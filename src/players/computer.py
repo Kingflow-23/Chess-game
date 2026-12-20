@@ -1,14 +1,30 @@
+import math
+import time
+from dataclasses import dataclass
 from typing import Tuple, Optional, List
 
 from src.board import Board
-from src.pieces import (
+from src.board.pieces import (
     King,
     Pawn,
     Rook,
     Queen,
-    Bishop,
-    Knight,
 )  # import all piece classes used
+from src.players.settings import AISettings
+
+
+@dataclass(frozen=True)
+class SearchResult:
+    """Best completed search result, scored from the analyzing side's view."""
+
+    move: Optional[Tuple[Tuple[int, int], Tuple[int, int]]]
+    score: int
+    depth: int
+    nodes: int
+
+
+class _SearchTimeout(Exception):
+    """Internal signal used to stop an iterative-deepening pass at its deadline."""
 
 
 class ComputerPlayer:
@@ -17,14 +33,13 @@ class ComputerPlayer:
     with alpha-beta pruning, quiescence search, iterative deepening, transposition table,
     PST-based evaluation and light-weight make/undo for the search.
 
-    Important behavior:
-      - Prefers faster mate (score = MATE_SCORE - depth).
-      - Applies a penalty to stalemate for side to move to avoid forcing stalemate when winning.
+    Search is capped by both a maximum depth and a time budget; all chess rules and
+    positional evaluation in this class are implemented directly in this project.
     """
 
     # scoring constants
     MATE_SCORE = 100000
-    STALEMATE_PENALTY = 30000  # penalty applied to the side that stalemates (encourages avoiding stalemate)
+    MAX_QUIESCENCE_DEPTH = 8
 
     # --- Class-level PSTs to avoid rebuilding each evaluation ---
     piece_values = {"p": 100, "n": 320, "b": 330, "r": 500, "q": 900, "k": 20000}
@@ -107,7 +122,9 @@ class ComputerPlayer:
         [-50, -40, -30, -20, -20, -30, -40, -50],
     ]
 
-    def __init__(self, color: str) -> None:
+    def __init__(
+        self, color: str, settings: Optional[AISettings] = None
+    ) -> None:
         """
         Initializes the computer player with the given color and creates an empty transposition table.
 
@@ -117,66 +134,24 @@ class ComputerPlayer:
 
         self.color = color
         self.opponent_color = "w" if color == "b" else "b"
+        self.settings = settings or AISettings()
         self.transposition_table = {}  # Stores evaluated board states
 
         # --- Position repetition tracking ---
         self.position_counts = {}  # key: position key, value: occurrence count
+        self._deadline = 0.0
+        self._nodes = 0
 
-    def board_hash(self, board: Board) -> int:
-        """
-        Generates a hash for the current board state.
-
-        This implementation converts the board's 2D list into a string representation,
-        replacing empty squares with "-", and then hashes that string.
-
-        Args:
-            board (Board): The current board state.
-
-        Returns:
-            int: A hash value representing the board state.
-        """
-        board_str = "".join(
-            "".join(piece.piece_type if piece is not None else "-" for piece in row)
-            for row in board.board
-        )
-        return hash(board_str)
+    def _check_search_deadline(self) -> None:
+        """Check the clock periodically to keep the recursive search inexpensive."""
+        self._nodes += 1
+        should_check_time = self._nodes == 1 or self._nodes % 32 == 0
+        if should_check_time and time.monotonic() >= self._deadline:
+            raise _SearchTimeout
 
     def get_position_key(self, board: Board, turn: str) -> str:
-        # Piece placement
-        board_str = ""
-        for row in board.board:
-            for piece in row:
-                if piece:
-                    board_str += piece.color + piece.piece_type
-                else:
-                    board_str += "--"
-
-        # Castling rights (assumes board.rook_moved is a dict like {"w_kingside": False, ...})
-        castling_str = "".join([k for k, v in board.rook_moved.items() if not v]) or "-"
-
-        # En passant (only if a pawn can actually capture it)
-        en_passant_str = "-"
-        if getattr(board, "move_history", None):
-            last_move = board.move_history[-1]
-            if last_move["piece"].piece_type == "p":
-                start_row, start_col = last_move["start"]
-                end_row, end_col = last_move["end"]
-                if abs(start_row - end_row) == 2:
-                    ep_row = (start_row + end_row) // 2
-                    ep_col = start_col
-                    for dc in [-1, 1]:
-                        adj_col = ep_col + dc
-                        if 0 <= adj_col < 8:
-                            adj_piece = board.board[ep_row][adj_col]
-                            if (
-                                adj_piece
-                                and adj_piece.color != last_move["piece"].color
-                                and adj_piece.piece_type == "p"
-                            ):
-                                en_passant_str = f"{ep_row}{ep_col}"
-                                break
-
-        return f"{board_str}_{turn}_{castling_str}_{en_passant_str}"
+        """Return a state key suitable for transposition and repetition checks."""
+        return board.position_key(turn)
 
     # --- Lightweight move/undo for AI search ---
     def make_move_light(
@@ -205,7 +180,18 @@ class ComputerPlayer:
             "castling": None,
             "en_passant": False,
             "promotion": None,
+            "king_moved": board.king_moved.copy(),
+            "rook_moved": board.rook_moved.copy(),
+            "last_move": board.last_move,
         }
+        if piece is None:
+            raise ValueError(f"No piece at move start square {start}")
+
+        if isinstance(captured, Rook):
+            board.mark_rook_moved(captured.color, (captured.row, captured.col))
+
+        if isinstance(piece, Rook):
+            board.mark_rook_moved(piece.color, start)
 
         # --- Handle castling ---
         if isinstance(piece, King) and abs(start[1] - end[1]) == 2:
@@ -213,14 +199,22 @@ class ComputerPlayer:
             rook_start_col = 7 if end[1] > start[1] else 0
             rook_end_col = start[1] + 1 if end[1] > start[1] else start[1] - 1
             rook = board.board[start[0]][rook_start_col]
+            if not isinstance(rook, Rook) or rook.color != piece.color:
+                raise ValueError("Castling move requires a friendly rook")
             board.board[start[0]][rook_end_col] = rook
             board.board[start[0]][rook_start_col] = None
             rook.col = rook_end_col
+            board.rook_moved[f"{piece.color}_{move_info['castling']}"] = True
 
         # --- Handle en passant ---
-        elif isinstance(piece, Pawn) and captured is None and start[1] != end[1]:
+        elif (
+            isinstance(piece, Pawn)
+            and captured is None
+            and start[1] != end[1]
+            and board.last_move
+            and board.is_en_passant(piece, start, end, board.last_move)
+        ):
             move_info["en_passant"] = True
-            captured_row = start[0] if piece.color == "w" else start[0]
             captured_piece = board.board[start[0]][end[1]]  # pawn being captured
             move_info["captured"] = captured_piece
             board.board[start[0]][end[1]] = None
@@ -229,6 +223,7 @@ class ComputerPlayer:
         board.board[end[0]][end[1]] = piece
         board.board[start[0]][start[1]] = None
         piece.row, piece.col = end
+        board.last_move = (move_info["piece"], start, end)
 
         # --- Handle promotion ---
         if isinstance(piece, Pawn) and (end[0] == 0 or end[0] == 7):
@@ -247,6 +242,7 @@ class ComputerPlayer:
                 board.white_king = end
             else:
                 board.black_king = end
+            board.king_moved[piece.color] = True
 
         return move_info
 
@@ -280,11 +276,13 @@ class ComputerPlayer:
 
         # --- Undo en passant ---
         if move_info["en_passant"]:
-            captured_row = start[0] - 1 if piece.color == "w" else start[0] + 1
-            board.board[captured_row][end[1]] = captured
+            board.board[start[0]][end[1]] = captured
             board.board[end[0]][end[1]] = None
             board.board[start[0]][start[1]] = piece
             piece.row, piece.col = start
+            board.king_moved = move_info["king_moved"]
+            board.rook_moved = move_info["rook_moved"]
+            board.last_move = move_info["last_move"]
             return
 
         # --- Normal undo ---
@@ -298,6 +296,10 @@ class ComputerPlayer:
                 board.white_king = move_info["king_pos"]
             else:
                 board.black_king = move_info["king_pos"]
+
+        board.king_moved = move_info["king_moved"]
+        board.rook_moved = move_info["rook_moved"]
+        board.last_move = move_info["last_move"]
 
     # --- Evaluation functions ---
     def is_endgame(self, board: Board) -> bool:
@@ -373,19 +375,29 @@ class ComputerPlayer:
         pawn_columns = {"w": [0] * 8, "b": [0] * 8}
         bishop_count = {"w": 0, "b": 0}
 
-        # --- Single pass over the board ---
+        for row in board.board:
+            for piece in row:
+                if piece is None:
+                    continue
+                if piece.piece_type == "p":
+                    pawn_columns[piece.color][piece.col] += 1
+                elif piece.piece_type == "b":
+                    bishop_count[piece.color] += 1
+
         for row in range(8):
             for col in range(8):
                 piece = board.board[row][col]
                 if not piece:
                     continue
 
-                base_value = self.piece_values[piece.piece_type]
+                base_value = (
+                    self.piece_values[piece.piece_type] * self.settings.material_weight
+                )
                 pst_bonus = (
                     pst[piece.piece_type][row][col]
                     if piece.color == "w"
                     else pst[piece.piece_type][7 - row][col]
-                )
+                ) * self.settings.positional_weight
 
                 if piece.color == self.color:
                     score += base_value + pst_bonus
@@ -394,8 +406,6 @@ class ComputerPlayer:
 
                 # --- Pawn tracking for structure and passed pawns ---
                 if piece.piece_type == "p":
-                    pawn_columns[piece.color][col] += 1
-
                     # Passed pawn check (early exit once blocked)
                     direction = -1 if piece.color == "w" else 1
                     passed = True
@@ -415,16 +425,19 @@ class ComputerPlayer:
                         if not passed:
                             break
                     if passed:
-                        rank = row if piece.color == "b" else 7 - row
-                        bonus = 10 * (7 - rank)
+                        advanced_squares = (
+                            6 - row if piece.color == "w" else row - 1
+                        )
+                        bonus = (
+                            10
+                            * max(0, min(5, advanced_squares))
+                            * self.settings.pawn_structure_weight
+                        )
                         if endgame:
                             bonus *= 2
                         score += bonus if piece.color == self.color else -bonus
 
                     # Isolated/doubled pawns will be calculated later
-
-                elif piece.piece_type == "b":
-                    bishop_count[piece.color] += 1
 
                 elif piece.piece_type == "r":
                     # --- Inline rook file bonuses ---
@@ -433,14 +446,14 @@ class ComputerPlayer:
                     bonus = 0
                     if piece.color == "w":
                         if not has_white_pawn and not has_black_pawn:
-                            bonus = 25
+                            bonus = 25 * self.settings.positional_weight
                         elif not has_white_pawn:
-                            bonus = 15
+                            bonus = 15 * self.settings.positional_weight
                     else:
                         if not has_black_pawn and not has_white_pawn:
-                            bonus = 25
+                            bonus = 25 * self.settings.positional_weight
                         elif not has_black_pawn:
-                            bonus = 15
+                            bonus = 15 * self.settings.positional_weight
                     score += bonus if piece.color == self.color else -bonus
 
         # --- Pawn structure penalties ---
@@ -448,89 +461,74 @@ class ComputerPlayer:
             penalty = 0
             for col in range(8):
                 if pawn_columns[color][col] > 1:
-                    penalty += 20 * (pawn_columns[color][col] - 1)  # doubled
+                    penalty += (
+                        20
+                        * (pawn_columns[color][col] - 1)
+                        * self.settings.pawn_structure_weight
+                    )
                 if pawn_columns[color][col] > 0:
                     if (col == 0 or pawn_columns[color][col - 1] == 0) and (
                         col == 7 or pawn_columns[color][col + 1] == 0
                     ):
-                        penalty += 15  # isolated
+                        penalty += 15 * self.settings.pawn_structure_weight
             score += -penalty if color == self.color else penalty
 
         # --- Bishop pair bonus ---
         for color in ["w", "b"]:
             if bishop_count[color] >= 2:
-                score += 40 if color == self.color else -40
+                bonus = 40 * self.settings.positional_weight
+                score += bonus if color == self.color else -bonus
 
-        return score
+        return int(round(score))
 
     def quiescence(
         self, board: Board, alpha: float, beta: float, color: str, depth: int = 0
     ) -> int:
-        """
-        Performs quiescence search to reduce horizon effect.
+        """Search captures (and all evasions while checked) to stabilize leaf scores."""
+        self._check_search_deadline()
+        in_check = board.is_check(color)
+        if depth >= self.MAX_QUIESCENCE_DEPTH:
+            if not self.get_all_moves(board, color):
+                return -self.MATE_SCORE + depth if in_check else 0
+            score = self.evaluate_board(board)
+            return score if color == self.color else -score
 
-        Args:
-            board (Board): Current board.
-            alpha (float): Alpha value for pruning.
-            beta (float): Beta value for pruning.
-            color (str): Color to move.
-            depth (int): Current depth in quiescence search.
+        if not in_check:
+            stand_pat = self.evaluate_board(board)
+            if color != self.color:
+                stand_pat = -stand_pat
+            if stand_pat >= beta:
+                return int(beta)
+            alpha = max(alpha, stand_pat)
 
-        Returns:
-            int: Evaluated score.
-        """
-        stand_pat = self.evaluate_board(board)
-        if color != self.color:
-            stand_pat = -stand_pat
-
-        if stand_pat >= beta:
-            return beta
-
-        if alpha < stand_pat:
-            alpha = stand_pat
-
-        # Generate captures + checks
         moves = self.get_all_moves(board, color)
-
         if not moves:
-            # No legal moves -> mate or stalemate
-            if board.is_check(color):
-                # side to move is checkmated -> huge negative (from perspective of side to move)
-                return -self.MATE_SCORE + depth
-            else:
-                # stalemate -> draw
-                return 0
+            return -self.MATE_SCORE + depth if in_check else 0
 
-        capture_or_check_moves = []
-
-        for move in moves:
-            target_piece = board.board[move[1][0]][move[1][1]]
-
-            if target_piece is not None:
-                capture_or_check_moves.append(move)
-
-            else:
-                # If the move results in a check, include it
-                move_info = self.make_move_light(board, move[0], move[1])
-                is_check = board.is_check("b" if color == "w" else "w")
+        for start, end in moves:
+            target = board.board[end[0]][end[1]]
+            if not in_check and target is None:
+                moving_piece = board.board[start[0]][start[1]]
+                is_en_passant = (
+                    isinstance(moving_piece, Pawn)
+                    and board.last_move is not None
+                    and board.is_en_passant(moving_piece, start, end, board.last_move)
+                )
+                if not is_en_passant:
+                    continue
+            move_info = self.make_move_light(board, start, end)
+            try:
+                score = -self.quiescence(
+                    board, -beta, -alpha, "b" if color == "w" else "w", depth + 1
+                )
+            finally:
                 self.undo_move_light(board, move_info)
-                if is_check:
-                    capture_or_check_moves.append(move)
-
-        # Search them
-        for move in capture_or_check_moves:
-            move_info = self.make_move_light(board, move[0], move[1])
-            score = -self.quiescence(
-                board, -beta, -alpha, "b" if color == "w" else "w", depth + 1
-            )
-            self.undo_move_light(board, move_info)
 
             if score >= beta:
-                return beta
-
+                return int(beta)
             alpha = max(alpha, score)
 
-        return alpha
+        return int(alpha)
 
     def negamax(
         self,
@@ -540,89 +538,32 @@ class ComputerPlayer:
         beta: float,
         color: str,
     ) -> Tuple[int, Optional[Tuple[Tuple[int, int], Tuple[int, int]]]]:
-        """
-        Negamax search with alpha-beta pruning, repetition handling, and transposition table.
+        """Return the best score and move, with scores from ``color``'s view.
 
-        This function evaluates chess positions recursively using the negamax framework,
-        which is equivalent to minimax but exploits symmetry to simplify logic.
-        Scores are always returned from the perspective of the player to move.
-
-        Args:
-            board (Board): The current board state.
-            depth (int): Remaining depth to search.
-            alpha (float): Alpha bound for alpha-beta pruning (lower bound).
-            beta (float): Beta bound for alpha-beta pruning (upper bound).
-            color (str): Side to move ("w" or "b").
-
-        Returns:
-            Tuple[int, Optional[Tuple[start, end]]]:
-                - The best evaluation score achievable from this position.
-                - The corresponding best move (as ((row_from, col_from), (row_to, col_to))),
-                or None if no move is available.
-
-        Key Features:
-            - **Repetition handling:**
-                - Threefold repetition → treated as a draw (returns -STALEMATE_PENALTY).
-                - Twofold repetition → discouraged with a soft penalty (-400 by default).
-                - This prevents the engine from intentionally forcing perpetual checks
-                unless there is no better option.
-
-            - **Transposition table (TT):**
-                - Uses a hash of the board position for caching evaluations.
-                - If the position is already evaluated, returns the stored score/move
-                adjusted for any repetition penalty.
-
-            - **Terminal conditions:**
-                - Depth == 0 → fall back to quiescence search for tactical stability.
-                - No legal moves:
-                    - If in check → checkmate (score = -MATE_SCORE + depth).
-                    - Else → stalemate (score = -STALEMATE_PENALTY).
-
-            - **Alpha-beta pruning:**
-                - Cuts off branches when `alpha >= beta` to improve efficiency.
-
-            - **Mate scoring:**
-                - Checkmate is scored as `-MATE_SCORE + depth` (the sooner the mate,
-                the higher the score for the mating side).
-                - This ensures the engine prefers faster mates and delays being mated.
-
-            - **Repetition penalty application:**
-                - Applied consistently at all levels (leaf and recursive nodes).
-                - Soft discouragement avoids draw loops unless forced.
-
+        A third occurrence on the current search path is treated as a draw.
+        Transposition entries include the full move-relevant position key and
+        depth; alpha-beta cutoffs are not cached as exact scores.
         """
         # --- Generate position key ---
         pos_key = self.get_position_key(board, color)
-        self.position_counts[pos_key] = self.position_counts.get(pos_key, 0) + 1
-
-        repeat_count = self.position_counts[pos_key]
+        repeat_count = self.position_counts.get(pos_key, 0) + 1
+        self.position_counts[pos_key] = repeat_count
 
         # --- Handle repetition explicitly ---
         if repeat_count >= 3:
-            # Threefold repetition = draw → treat as stalemate
             self.position_counts[pos_key] -= 1
-            return -self.STALEMATE_PENALTY, None
+            return 0, None
 
-        elif repeat_count == 2:
-            # Apply soft penalty to discourage repetition loops
-            repetition_penalty = 400
-
-        else:
-            repetition_penalty = 0
-
-        # --- Transposition table ---
-        board_key = hash(
-            str([[p.piece_type if p else "-" for p in r] for r in board.board])
-        )
-        if board_key in self.transposition_table:
+        # Repetition rights and the active side are part of the key; only exact
+        # entries from non-repeating paths can be safely reused.
+        cached = self.transposition_table.get(pos_key)
+        if repeat_count == 1 and cached and cached[0] == depth:
             self.position_counts[pos_key] -= 1
-            stored_eval, stored_move = self.transposition_table[board_key]
-            return stored_eval - repetition_penalty, stored_move
+            return cached[1], cached[2]
 
         # --- Depth 0: quiescence search ---
         if depth == 0:
-            score = self.quiescence(board, alpha, beta, color) - repetition_penalty
-            self.transposition_table[board_key] = (score, None)
+            score = self.quiescence(board, alpha, beta, color)
             self.position_counts[pos_key] -= 1
             return score, None
 
@@ -632,25 +573,30 @@ class ComputerPlayer:
             if board.is_check(color):
                 score = -self.MATE_SCORE + depth
             else:
-                score = -self.STALEMATE_PENALTY
-            self.transposition_table[board_key] = (score, None)
+                score = 0
             self.position_counts[pos_key] -= 1
+            if repeat_count == 1:
+                self.transposition_table[pos_key] = (depth, score, None)
             return score, None
 
         best_move = None
         max_eval = float("-inf")
+        cutoff = False
+        original_alpha = alpha
 
         for move in moves:
             move_info = self.make_move_light(board, move[0], move[1])
-            eval_score, _ = self.negamax(
-                board,
-                depth - 1,
-                -beta,
-                -alpha,
-                "b" if color == "w" else "w",
-            )
-            eval_score = -eval_score
-            self.undo_move_light(board, move_info)
+            try:
+                eval_score, _ = self.negamax(
+                    board,
+                    depth - 1,
+                    -beta,
+                    -alpha,
+                    "b" if color == "w" else "w",
+                )
+                eval_score = -eval_score
+            finally:
+                self.undo_move_light(board, move_info)
 
             if eval_score > max_eval:
                 max_eval = eval_score
@@ -658,16 +604,22 @@ class ComputerPlayer:
 
             alpha = max(alpha, eval_score)
             if alpha >= beta:
+                cutoff = True
                 break
 
-        # Store in TT with penalty included
-        max_eval -= repetition_penalty
-        self.transposition_table[board_key] = (max_eval, best_move)
+        # Alpha-beta cutoffs are bounds, so cache only fully searched values.
+        if (
+            not cutoff
+            and repeat_count == 1
+            and max_eval > original_alpha
+            and max_eval < beta
+        ):
+            self.transposition_table[pos_key] = (depth, int(max_eval), best_move)
 
         # Decrement repetition count after recursion
         self.position_counts[pos_key] -= 1
 
-        return max_eval, best_move
+        return int(max_eval), best_move
 
     def get_all_moves(
         self, board: Board, color: str
@@ -687,7 +639,7 @@ class ComputerPlayer:
             for col in range(8):
                 piece = board.board[row][col]
                 if piece and piece.color == color:
-                    for dest in piece.valid_moves(board):
+                    for dest in piece.valid_moves(board, board.last_move):
                         moves.append(((row, col), dest))
 
         # Sort moves: promotions > captures > others
@@ -710,27 +662,74 @@ class ComputerPlayer:
         return moves
 
     def get_best_move(
-        self, board: Board, max_depth: int = 5
+        self,
+        board: Board,
+        max_depth: Optional[int] = None,
+        time_limit: Optional[float] = None,
     ) -> Optional[Tuple[Tuple[int, int], Tuple[int, int]]]:
+        """Return the chosen move while keeping the legacy move-only API."""
+        return self.analyze(board, max_depth, time_limit).move
+
+    def analyze(
+        self,
+        board: Board,
+        max_depth: Optional[int] = None,
+        time_limit: Optional[float] = None,
+    ) -> SearchResult:
         """
-        Finds the best move using iterative deepening.
+        Search a position and report the move, score, completed depth, and nodes.
 
         Args:
-            board (Board): Current board.
-            max_depth (int): Maximum search depth.
+            board (Board): Current board state.
+            max_depth (Optional[int]): Maximum ply depth; defaults to settings.
+            time_limit (Optional[float]): Search budget in seconds; defaults to settings.
 
         Returns:
-            Optional[Tuple[start, end]]: Best move found.
+            SearchResult: Score is positive when the analyzing side is favored.
         """
-        best_move = None
-        for depth in range(2, max_depth + 1):
-            score, move = self.negamax(
-                board, depth, float("-inf"), float("inf"), self.color
-            )
-            if move:
-                best_move = move
+        max_depth = self.settings.max_depth if max_depth is None else max_depth
+        time_limit = self.settings.time_limit if time_limit is None else time_limit
+        if isinstance(max_depth, bool) or not isinstance(max_depth, int):
+            raise ValueError("max_depth must be an integer")
+        depth_limits = AISettings.RANGES["max_depth"]
+        if not depth_limits[0] <= max_depth <= depth_limits[1]:
+            raise ValueError("max_depth must be between 1 and 8")
+        time_limits = AISettings.RANGES["time_limit"]
+        if (
+            isinstance(time_limit, bool)
+            or not isinstance(time_limit, (int, float))
+            or not math.isfinite(time_limit)
+            or not time_limits[0] <= time_limit <= time_limits[1]
+        ):
+            raise ValueError("time_limit must be between 0.1 and 3.0 seconds")
 
-            if score >= self.MATE_SCORE - 10:
-                break
+        legal_moves = self.get_all_moves(board, self.color)
+        if not legal_moves:
+            score = -self.MATE_SCORE if board.is_check(self.color) else 0
+            return SearchResult(None, score, 0, 0)
 
-        return best_move
+        best_move = legal_moves[0]
+        best_score = self.evaluate_board(board)
+        completed_depth = 0
+        self.transposition_table.clear()
+        self.position_counts.clear()
+        self._nodes = 0
+        self._deadline = time.monotonic() + time_limit
+
+        try:
+            for depth in range(1, max_depth + 1):
+                score, move = self.negamax(
+                    board, depth, float("-inf"), float("inf"), self.color
+                )
+                if move is not None:
+                    best_move = move
+                    best_score = score
+                    completed_depth = depth
+                if score >= self.MATE_SCORE - max_depth:
+                    break
+        except _SearchTimeout:
+            pass
+        finally:
+            self.position_counts.clear()
+
+        return SearchResult(best_move, best_score, completed_depth, self._nodes)

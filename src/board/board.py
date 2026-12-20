@@ -1,8 +1,16 @@
 from typing import List, Optional, Tuple, Dict, Any
 
-from settings import *
+import pygame
 
-from src.pieces import *
+from settings import (
+    BOARD_OFFSET_X,
+    BOARD_OFFSET_Y,
+    BOARD_THEMES,
+    COLS,
+    ROWS,
+    SQUARE_SIZE,
+)
+from src.board.pieces import Bishop, King, Knight, Pawn, Piece, Queen, Rook
 
 
 class Board:
@@ -26,6 +34,8 @@ class Board:
             "b_kingside": False,
             "b_queenside": False,
         }
+        self.last_move = None
+        self.theme = "classic"
 
     def clone(self) -> "Board":
         """
@@ -47,7 +57,57 @@ class Board:
         new_board.black_king = self.black_king
         new_board.king_moved = self.king_moved.copy()
         new_board.rook_moved = self.rook_moved.copy()
+        new_board.theme = self.theme
+        if self.last_move:
+            last_piece, start, end = self.last_move
+            cloned_piece = new_board.board[end[0]][end[1]]
+            if isinstance(cloned_piece, type(last_piece)):
+                new_board.last_move = (cloned_piece, start, end)
+            else:
+                new_board.last_move = self.last_move
+        else:
+            new_board.last_move = None
         return new_board
+
+    def position_key(self, turn: str) -> str:
+        """Return a repetition/search key including rights that affect legal moves."""
+        placement = "".join(
+            piece.color + piece.piece_type if piece else "--"
+            for row in self.board
+            for piece in row
+        )
+        castling = "".join(
+            f"{color}_{side}"
+            for color in ("w", "b")
+            for side in ("kingside", "queenside")
+            if not self.king_moved[color]
+            and not self.rook_moved[f"{color}_{side}"]
+        ) or "-"
+
+        en_passant = "-"
+        if self.last_move:
+            last_piece, start, end = self.last_move
+            if isinstance(last_piece, Pawn) and abs(start[0] - end[0]) == 2:
+                for col in (end[1] - 1, end[1] + 1):
+                    if 0 <= col < COLS:
+                        adjacent = self.board[end[0]][col]
+                        if (
+                            isinstance(adjacent, Pawn)
+                            and adjacent.color != last_piece.color
+                        ):
+                            target_row = (start[0] + end[0]) // 2
+                            en_passant = f"{target_row}{end[1]}"
+                            break
+
+        return f"{placement}_{turn}_{castling}_{en_passant}"
+
+    def mark_rook_moved(self, color: str, position: Tuple[int, int]) -> None:
+        """Remove castling rights when a home-square rook moves or is captured."""
+        row, col = position
+        home_row = 7 if color == "w" else 0
+        if row == home_row and col in (0, 7):
+            side = "queenside" if col == 0 else "kingside"
+            self.rook_moved[f"{color}_{side}"] = True
 
     def create_board(self) -> List[List[Optional[Piece]]]:
         """
@@ -106,12 +166,9 @@ class Board:
 
                 x, y = self.to_screen_coords(row, col, flipped)
 
-                # Default square color
-                if flipped:
-                    # Invert the colors when flipped
-                    color = LIGHT_BROWN if (row + col) % 2 != 0 else DARK_BROWN
-                else:
-                    color = LIGHT_BROWN if (row + col) % 2 == 0 else DARK_BROWN
+                light, dark = BOARD_THEMES[self.theme]
+                light_square = (row + col) % 2 == (1 if flipped else 0)
+                color = light if light_square else dark
 
                 # Highlight king in red if in check
                 if (white_in_check and (row, col) == self.white_king) or (
@@ -132,9 +189,9 @@ class Board:
         self, row: int, col: int, flipped: bool = False
     ) -> Tuple[int, int, int]:
         """Return the correct color of a square (row, col), respecting perspective."""
-        if flipped:
-            return LIGHT_BROWN if (row + col) % 2 != 0 else DARK_BROWN
-        return LIGHT_BROWN if (row + col) % 2 == 0 else DARK_BROWN
+        light, dark = BOARD_THEMES[self.theme]
+        light_square = (row + col) % 2 == (1 if flipped else 0)
+        return light if light_square else dark
 
     def to_screen_coords(
         self, row: int, col: int, flipped: bool = False
@@ -144,12 +201,20 @@ class Board:
         If flipped is True it returns coords for black's perspective (board rotated 180°).
         """
         if not flipped:
-            return col * SQUARE_SIZE, row * SQUARE_SIZE
+            return (
+                BOARD_OFFSET_X + col * SQUARE_SIZE,
+                BOARD_OFFSET_Y + row * SQUARE_SIZE,
+            )
         # flipped: mirror both axes
-        return (COLS - 1 - col) * SQUARE_SIZE, (ROWS - 1 - row) * SQUARE_SIZE
+        return (
+            BOARD_OFFSET_X + (COLS - 1 - col) * SQUARE_SIZE,
+            BOARD_OFFSET_Y + (ROWS - 1 - row) * SQUARE_SIZE,
+        )
 
     def from_screen_coords(self, x: int, y: int, flipped: bool) -> Tuple[int, int]:
         """Convert screen pixel coordinates back to board (row, col)."""
+        x -= BOARD_OFFSET_X
+        y -= BOARD_OFFSET_Y
         col, row = x // SQUARE_SIZE, y // SQUARE_SIZE
         if flipped:
             row = ROWS - 1 - row
@@ -229,13 +294,16 @@ class Board:
             None
         """
         if not last_move:
-            return  # No last move to highlight
+            return
 
-        start_pos, end_pos = last_move
-        start_row, start_col = start_pos
-        end_row, end_col = end_pos
+        (start_row, start_col), (end_row, end_col) = last_move
+        if not all(
+            0 <= coordinate < limit
+            for position in last_move
+            for coordinate, limit in zip(position, (ROWS, COLS))
+        ):
+            return
 
-        # Define colors
         yellow = (255, 255, 0)  # Normal move highlight
         red = (255, 0, 0)  # Capture highlight
 
@@ -264,7 +332,7 @@ class Board:
         last_move: Tuple[Any, Tuple[int, int], Tuple[int, int]],
     ) -> bool:
         """
-        Checks if an en passant capture is possible.
+        Checks whether a move has the shape and timing of en passant.
 
         Args:
             piece (Piece): The pawn attempting en passant.
@@ -273,7 +341,7 @@ class Board:
             last_move (tuple): The last move made (moved piece, start position, end position).
 
         Returns:
-            bool: True if en passant is legal, False otherwise.
+            bool: True for an en-passant candidate; king safety is checked separately.
         """
 
         if isinstance(piece, Pawn) and last_move:
@@ -315,6 +383,22 @@ class Board:
         end_row, end_col = end_pos
 
         if piece:
+            captured_piece = self.board[end_row][end_col]
+            if (
+                isinstance(piece, Pawn)
+                and captured_piece is None
+                and start_col != end_col
+                and last_move
+                and self.is_en_passant(piece, start_pos, end_pos, last_move)
+            ):
+                captured_piece = self.board[last_move[2][0]][last_move[2][1]]
+                self.board[last_move[2][0]][last_move[2][1]] = None
+
+            if isinstance(captured_piece, Rook):
+                self.mark_rook_moved(
+                    captured_piece.color, (captured_piece.row, captured_piece.col)
+                )
+
             if isinstance(piece, King):  # Track king's position for check detection
                 if piece.color == "w":
                     self.white_king = (end_row, end_col)
@@ -335,24 +419,10 @@ class Board:
                         self.board[start_row][rook_start_col] = None
                         self.board[start_row][rook_end_col] = rook
                         rook.col = rook_end_col
-                    ""
-                    # Update piece's state
-                    self.king_moved[piece.color] = True
                     self.rook_moved[f"{piece.color}_{castling_type}"] = True
 
             if isinstance(piece, Rook):
-                self.rook_moved[
-                    f"{piece.color}_{'kingside' if piece.col >= 4 else 'queenside'}"
-                ] = True
-
-            # En Passant Handling
-            if isinstance(piece, Pawn) and last_move:
-                _, _, last_move_end = last_move
-
-                if self.is_en_passant(piece, start_pos, end_pos, last_move):
-                    self.board[last_move_end[0]][
-                        last_move_end[1]
-                    ] = None  # Remove the captured pawn
+                self.mark_rook_moved(piece.color, start_pos)
 
             # **🔹 Pawn Promotion Handling**
             if isinstance(piece, Pawn) and (end_row == 0 or end_row == 7):
@@ -376,6 +446,7 @@ class Board:
             # Clear old position
             self.board[start_row][start_col] = None
             piece.row, piece.col = end_row, end_col
+            self.last_move = (piece, start_pos, end_pos)
 
     def can_castle(self, color: str) -> Dict[str, bool]:
         """
@@ -395,7 +466,12 @@ class Board:
 
         # Ensure the king is in the correct position and has not moved
         king = self.board[row][king_col]
-        if king is None or not isinstance(king, King) or self.king_moved[color]:
+        if (
+            king is None
+            or not isinstance(king, King)
+            or king.color != color
+            or self.king_moved[color]
+        ):
             return castling_rights  # King has moved or is not in the correct position
 
         # Kingside Castling (King moves two squares to the right)
@@ -404,6 +480,7 @@ class Board:
             if (
                 self.board[row][rook_col] is not None
                 and isinstance(self.board[row][rook_col], Rook)
+                and self.board[row][rook_col].color == color
                 and all(
                     self.board[row][col] is None for col in [5, 6]
                 )  # f, g must be empty
@@ -419,6 +496,7 @@ class Board:
             if (
                 self.board[row][rook_col] is not None
                 and isinstance(self.board[row][rook_col], Rook)
+                and self.board[row][rook_col].color == color
                 and all(
                     self.board[row][col] is None for col in [1, 2, 3]
                 )  # b, c, d must be empty
@@ -622,42 +700,20 @@ class Board:
         Returns:
             bool: True if the player is in checkmate, False otherwise.
         """
-        if not self.is_check(color):
-            return False  # Can't be checkmate if not in check
-
-        # Loop over all pieces of the given color
-        for row in range(ROWS):
-            for col in range(COLS):
-                piece = self.board[row][col]
-                if piece and piece.color == color:
-                    if piece.valid_moves(
-                        self
-                    ):  # If the piece has ANY valid moves, no checkmate
-                        return False
-
-        return True  # No moves escape check, so it's checkmate
+        return self.get_game_status(color) == "checkmate"
 
     def is_stalemate(self, color: str) -> bool:
-        """
-        Determines if the given player is in stalemate (no legal moves, but not in check).
+        """Return whether ``color`` has no legal moves and is not in check."""
+        return self.get_game_status(color) == "stalemate"
 
-        Args:
-            color (str): The color of the player ('w' for white, 'b' for black).
-
-        Returns:
-            bool: True if the game is in stalemate, False otherwise.
-        """
-        if self.is_check(color):
-            return False  # Can't be stalemate if in check
-
-        # Loop over all pieces of the given color
+    def get_game_status(self, color: str) -> str:
+        """Classify a position once, avoiding separate full move scans for mate and stalemate."""
+        in_check = self.is_check(color)
         for row in range(ROWS):
             for col in range(COLS):
                 piece = self.board[row][col]
                 if piece and piece.color == color:
-                    if piece.valid_moves(
-                        self
-                    ):  # If the piece has ANY valid moves, no stalemate
-                        return False
+                    if piece.valid_moves(self, self.last_move):
+                        return "check" if in_check else "active"
 
-        return True  # No moves available, so it's stalemate
+        return "checkmate" if in_check else "stalemate"

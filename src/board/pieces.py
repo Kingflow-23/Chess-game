@@ -1,8 +1,12 @@
-from settings import *
-from typing import List, Tuple, Optional
+from abc import ABC, abstractmethod
+from typing import Dict, List, Tuple, Optional
+
+import pygame
+
+from settings import PIECES, ROWS, SQUARE_SIZE
 
 
-class Piece:
+class Piece(ABC):
     """
     Base class for all chess pieces.
 
@@ -39,6 +43,7 @@ class Piece:
         # Load the corresponding piece image
         self.image = PIECES[f"{color}{piece_type}"]
 
+    @abstractmethod
     def valid_moves(
         self,
         board,
@@ -55,9 +60,16 @@ class Piece:
         Returns:
             List[Tuple[int, int]]: A list of valid destination positions for the piece.
         """
-        pass
+        raise NotImplementedError
 
-    def safe_moves(self, board, moves: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    def safe_moves(
+        self,
+        board,
+        moves: List[Tuple[int, int]],
+        special_captures: Optional[
+            Dict[Tuple[int, int], Tuple[int, int]]
+        ] = None,
+    ) -> List[Tuple[int, int]]:
         """
         Filter out moves that would put the King in check.
 
@@ -74,11 +86,22 @@ class Piece:
 
         for move in moves:
             end_row, end_col = move
-            captured_piece = board.board[end_row][end_col]
+            target_piece = board.board[end_row][end_col]
+            if isinstance(target_piece, King):
+                continue
+            captured_position = (end_row, end_col)
+            special_captured_piece = None
+            if special_captures and move in special_captures:
+                captured_position = special_captures[move]
+                special_captured_piece = board.board[captured_position[0]][
+                    captured_position[1]
+                ]
 
             # Simulate move
             board.board[self.row][self.col] = None
             board.board[end_row][end_col] = self
+            if captured_position != move:
+                board.board[captured_position[0]][captured_position[1]] = None
             self.row, self.col = end_row, end_col
 
             # Check king safety
@@ -87,7 +110,11 @@ class Piece:
 
             # Revert move
             board.board[original_position[0]][original_position[1]] = self
-            board.board[end_row][end_col] = captured_piece
+            if captured_position != move:
+                board.board[captured_position[0]][captured_position[1]] = (
+                    special_captured_piece
+                )
+            board.board[end_row][end_col] = target_piece
             self.row, self.col = original_position
 
         return safe_moves
@@ -169,7 +196,7 @@ class Pawn(Piece):
             ):
                 moves.append((double_step_row, self.col))
 
-        # Capture diagonally
+        # Capture diagonally.
         for side_col in [self.col - 1, self.col + 1]:
             if (
                 0 <= side_col < 8 and 0 <= forward_row < 8
@@ -180,25 +207,24 @@ class Pawn(Piece):
                 ):
                     moves.append((forward_row, side_col))
 
-            # **En Passant Handling**
-            if last_move:
-                last_piece, last_start, last_end = last_move
+        en_passant_captures = {}
+        if last_move:
+            last_piece, last_start, last_end = last_move
+            target = (self.row + self.direction, last_end[1])
+            if (
+                isinstance(last_piece, Pawn)
+                and last_piece.color != self.color
+                and abs(last_start[0] - last_end[0]) == 2
+                and last_end[0] == self.row
+                and abs(last_end[1] - self.col) == 1
+                and 0 <= target[0] < ROWS
+                and board.board[target[0]][target[1]] is None
+                and board.board[last_end[0]][last_end[1]] is last_piece
+            ):
+                moves.append(target)
+                en_passant_captures[target] = last_end
 
-                if (
-                    isinstance(last_piece, Pawn)
-                    and abs(last_start[0] - last_end[0]) == 2
-                ):
-                    last_move_row, last_move_col = last_end
-
-                    # En Passant condition: the last pawn must be adjacent and in the row behind
-                    if last_move_row == self.row and abs(last_move_col - self.col) == 1:
-                        if (
-                            board.board[self.row + self.direction][last_move_col]
-                            is None
-                        ):
-                            moves.append((self.row + self.direction, last_move_col))
-
-        return self.safe_moves(board, moves)
+        return self.safe_moves(board, moves, en_passant_captures)
 
 
 class Rook(Piece):
@@ -265,7 +291,10 @@ class Knight(Piece):
         for d_row, d_col in knight_moves:
             r, c = self.row + d_row, self.col + d_col
             if 0 <= r < 8 and 0 <= c < 8:
-                if board.board[r][c] is None or board.board[r][c].color != self.color:
+                target = board.board[r][c]
+                if target is None or (
+                    target.color != self.color and not isinstance(target, King)
+                ):
                     moves.append((r, c))
 
         return self.safe_moves(board, moves)
@@ -367,7 +396,10 @@ class King(Piece):
         for d_row, d_col in directions:
             r, c = self.row + d_row, self.col + d_col
             if 0 <= r < 8 and 0 <= c < 8:
-                if board.board[r][c] is None or board.board[r][c].color != self.color:
+                target = board.board[r][c]
+                if target is None or (
+                    target.color != self.color and not isinstance(target, King)
+                ):
                     if not board.is_check_after_move(self, (r, c)):
                         moves.append((r, c))
 
