@@ -24,7 +24,7 @@ def draw_help_screen(screen: pygame.Surface, width: int, height: int) -> None:
         "C undoes; V redoes. In Player vs Computer, undo/redo covers your turn.",
         "Z resigns. Enter restarts after a result. Backspace returns to the menu.",
         "O opens AI tuning. F1 opens a quick guide during a game.",
-        "Study mode is two-player chess with an on-demand handmade-engine analysis.",
+        "Study mode includes an always-visible evaluation bar and on-demand engine analysis.",
         "The evaluation bar is from White's point of view; the suggested move is a hint.",
         "Analysis never makes a move automatically.",
         "",

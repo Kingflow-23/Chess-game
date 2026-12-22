@@ -55,7 +55,7 @@ Choose a fullscreen menu card by clicking it or pressing its number:
 2. **Player vs Computer** — select white, black, or a random color.
 3. **Computer vs Computer** — watch the two local AI players.
 4. **Help and controls** — learn the mouse controls and rules.
-5. **Study mode** — play local two-player chess and request engine analysis.
+5. **Study mode** — study positions with an always-visible evaluation bar and on-demand engine analysis.
 
 White moves first. Click a piece and then a legal destination, or drag and
 release it on that square. With legal-move hints enabled, quiet moves are
@@ -68,8 +68,8 @@ games; the AI promotes to a queen.
 
 ### Study mode
 
-Study mode is still Player vs Player: both people make moves with the mouse.
-Click **Analyze position** when you want the handmade engine to inspect the
+Study mode includes an always-visible evaluation bar. Click **Analyze position**
+when you want the handmade engine to inspect the
 current position. It reports a White-perspective evaluation, a suggested move,
 search depth, and node count, and highlights the suggestion on the board. It
 does not play the suggested move. If a move changes the board before analysis

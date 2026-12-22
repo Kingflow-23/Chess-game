@@ -8,7 +8,8 @@ chess engine.
 ## Features
 
 - Player vs Player, Player vs Computer (choose a color), and Computer vs
-  Computer, plus a two-player Study mode with on-demand engine analysis.
+  Computer, plus Study mode with an always-visible evaluation bar and
+  on-demand engine analysis.
 - Mouse click-to-move and drag/drop, legal-move hints, a rotatable board, and
   selectable board themes.
 - Castling, en-passant, promotion, check, checkmate, and stalemate.

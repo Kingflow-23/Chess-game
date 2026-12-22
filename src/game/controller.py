@@ -101,7 +101,7 @@ class Game:
             ("2", "Player vs Computer", "Play against the handmade AI"),
             ("3", "Computer vs Computer", "Watch two local AI players"),
             ("4", "Help and controls", "Learn the mouse controls and rules"),
-            ("5", "Study mode", "Play freely and analyze positions on demand"),
+            ("5", "Study mode", "Study with an always-visible evaluation bar"),
         )
         button_width = min(620, WIDTH - 48)
         gap = max(6, min(13, HEIGHT // 60))

@@ -288,8 +288,8 @@ This keeps allocation and copying down while preserving the original state.
 
 ## Study mode
 
-Study mode is a local two-player game with an extra **Analyze position**
-button. It does not change who moves and does not automatically play the
+Study mode has an always-visible evaluation bar and an **Analyze position**
+button for on-demand engine analysis. It does not automatically play the
 suggested move. When a checkmate or draw occurs, Study mode leaves the position
 on screen so it can still be analyzed or undone; ordinary match modes show the
 result screen and stop the game loop.
