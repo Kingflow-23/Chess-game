@@ -37,4 +37,4 @@ chess engine.
 
 ## Demo
 
-**Demo video/GIF:** _Add the uploaded demo link here._
+https://github.com/user-attachments/assets/aabda09a-a688-42b0-a93a-740904fbb03a
