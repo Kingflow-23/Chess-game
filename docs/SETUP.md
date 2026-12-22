@@ -53,29 +53,34 @@ Choose a fullscreen menu card by clicking it or pressing its number:
 
 1. **Player vs Player** — take turns on the same computer.
 2. **Player vs Computer** — select white, black, or a random color.
-3. **Computer vs Computer** — watch the two local AI players.
-4. **Help and controls** — learn the mouse controls and rules.
-5. **Study mode** — study positions with an always-visible evaluation bar and on-demand engine analysis.
+3. **Study mode** — inspect positions with live evaluation and candidate lines.
+4. **Computer vs Computer** — watch the two local AI players.
+5. **Help and controls** — learn the mouse controls and rules.
 
 White moves first. Click a piece and then a legal destination, or drag and
 release it on that square. With legal-move hints enabled, quiet moves are
 green, captures are red, and castling is blue. The fullscreen side panel shows
 whose turn it is, check status, captured pieces, and recent moves. Use its
 buttons to open help/settings, flip the board, and toggle hints; Study mode
-also offers on-demand analysis. Three board color themes are available in
-Settings. A pawn reaching the final rank opens a promotion selector in human
-games; the AI promotes to a queen.
+also analyzes positions continuously and displays up to three candidate moves
+and the main line. Computer vs Computer shows an evaluation bar; open Settings
+to tune White and Black independently. Search depth can be adjusted in-game
+from Settings. Three board color themes are available there. Human players
+choose their promotion piece; the AI searches queen, rook, bishop, and knight
+promotions.
+
+Right-drag on the board to draw a yellow arrow, right-click a square to
+highlight it, and left-click to clear all annotations.
 
 ### Study mode
 
-Study mode includes an always-visible evaluation bar. Click **Analyze position**
-when you want the handmade engine to inspect the
-current position. It reports a White-perspective evaluation, a suggested move,
-search depth, and node count, and highlights the suggestion on the board. It
-does not play the suggested move. If a move changes the board before analysis
-finishes, that stale result is discarded. Analysis runs in the background so
-the game remains interactive. This is the project's own bounded engine, not
-Stockfish.
+Study mode starts one background iterative-deepening search per position. It
+reports each completed depth as it arrives, up to the configured depth and
+time limits, with a White-perspective evaluation, the top three candidate
+moves, node count, and principal variation. The board draws an arrow for each
+candidate; analysis never plays a move. If a move changes the board before a
+search finishes, stale updates are discarded. This is the project's own
+bounded engine, not Stockfish.
 
 ## Controls
 
@@ -83,6 +88,9 @@ Stockfish.
 | --- | --- |
 | Click a piece, then click a destination | Select and move |
 | Drag and release | Move a selected piece |
+| Right-drag | Draw a yellow arrow |
+| Right-click a square | Toggle a yellow square highlight |
+| Left-click | Clear all board annotations, then perform the normal click action |
 | Side-panel buttons | Help, settings, flip, hints, and (in Study) analysis |
 | `F` | Flip board |
 | `S` | Toggle legal-move hints |
@@ -101,9 +109,10 @@ required. Settings can also be adjusted entirely with the mouse.
 ## AI tuning and saved preferences
 
 Open **Settings** from the game panel or press `O` to adjust search depth,
-time, and evaluation weights. Changes save automatically and apply to the next
-search; they do not restart an analysis already in progress. For exact ranges,
-defaults, and configuration-file locations, see the
+time, and evaluation weights. In Computer vs Computer, click the White AI or
+Black AI tab to tune each computer independently. Changes save automatically
+and apply to the next search; they do not restart a search already in progress.
+For exact ranges, defaults, and configuration-file locations, see the
 [AI settings reference](ALGORITHMS.md#adjustable-ai-settings).
 
 Preferences are stored outside the repository. Invalid settings or save

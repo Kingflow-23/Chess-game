@@ -1,21 +1,26 @@
 """Typed shape for a played move saved by the game controller."""
 
-from typing import Optional, Tuple, TypedDict, Union
+from typing import TypedDict
 
 from src.board.pieces import Piece
 
-Position = Tuple[int, int]
+Position = tuple[int, int]
 
 
 class MoveRecord(TypedDict):
-    """Information required to undo, redo, and display one completed move."""
+    """Snapshot of move effects needed by history, rendering, and rule restoration.
+
+    In addition to start/end and captured-piece information, the record keeps
+    special-move flags, castling rights, the halfmove counter, and the resulting
+    position key so undo/redo can restore the full game state.
+    """
 
     piece: Piece
     start: Position
     end: Position
-    captured: Optional[Piece]
+    captured: Piece | None
     en_passant: bool
-    castling: Union[bool, str, None]
+    castling: bool | str | None
     king_moved: dict[str, bool]
     rook_moved: dict[str, bool]
     promotion: bool

@@ -1,7 +1,6 @@
 """Drawing helpers for the fullscreen board HUD and in-game settings panel."""
 
 from functools import lru_cache
-from typing import Dict, List, Optional, Tuple
 
 import pygame
 
@@ -11,19 +10,20 @@ from settings import (
     BOARD_SIZE,
     GAME_TITLE,
     HEIGHT,
-    PANEL_X,
     PANEL_WIDTH,
+    PANEL_X,
     PIECES,
     SQUARE_SIZE,
     WIDTH,
 )
 from src.game.history import MoveRecord
 from src.game.text import fit_font, fit_text, wrap_text
+from src.players.computer import SearchLine, SearchMove
 from src.players.settings import AISettings
 
-Color = Tuple[int, int, int]
-ButtonMap = Dict[str, pygame.Rect]
-SettingButtons = Dict[str, Tuple[pygame.Rect, pygame.Rect]]
+Color = tuple[int, int, int]
+ButtonMap = dict[str, pygame.Rect]
+SettingButtons = dict[str, tuple[pygame.Rect, pygame.Rect]]
 
 PANEL_BG = (29, 34, 41)
 PANEL_CARD = (42, 49, 58)
@@ -35,22 +35,41 @@ BUTTON_BG = (57, 68, 80)
 
 @lru_cache(maxsize=32)
 def _fit_font(size: int, bold: bool = False) -> pygame.font.Font:
+    """
+    Retrieve a cached system font keyed by pixel size and weight.
+
+    HUD redraws occur every frame; caching avoids repeated font construction
+    while preserving separate regular and bold variants.
+    """
     return pygame.font.SysFont("segoeui", size, bold=bold)
 
 
 @lru_cache(maxsize=36)
 def _scaled_piece(key: str, size: int) -> pygame.Surface:
+    """
+    Return a smoothly scaled sprite for a captured piece, reusing cached output.
+
+    The cache key combines piece color/type and requested icon size so repeated
+    capture rows do not rescale the same source surface every frame.
+    """
     return pygame.transform.smoothscale(PIECES[key], (size, size))
 
 
 def _text(
     screen: pygame.Surface,
     value: str,
-    position: Tuple[int, int],
+    position: tuple[int, int],
     font: pygame.font.Font,
     color: Color = TEXT,
-    max_width: Optional[int] = None,
+    max_width: int | None = None,
 ) -> None:
+    """
+    Render text at the requested position and color, optionally width-limited.
+
+    When a maximum width is supplied, selects a fitting font and shortens the
+    value if needed before blitting. Without a limit, renders the original
+    string using the caller's font.
+    """
     if max_width is not None:
         font = fit_font(value, max_width, font.get_height(), bold=font.get_bold())
         value = fit_text(value, font, max_width)
@@ -61,8 +80,14 @@ def _draw_button(
     screen: pygame.Surface,
     rect: pygame.Rect,
     label: str,
-    mouse_pos: Tuple[int, int],
+    mouse_pos: tuple[int, int],
 ) -> None:
+    """
+    Paint a rounded button with a hover state and centered fitted label.
+
+    The rectangle is also the hit target returned to the controller, so this
+    helper changes only visuals and does not handle input.
+    """
     fill = (76, 91, 108) if rect.collidepoint(mouse_pos) else BUTTON_BG
     pygame.draw.rect(screen, fill, rect, border_radius=8)
     pygame.draw.rect(screen, (93, 108, 124), rect, width=1, border_radius=8)
@@ -77,6 +102,13 @@ def _draw_button(
 
 
 def _move_label(record: MoveRecord) -> str:
+    """
+    Format one played move using origin/destination algebraic coordinates.
+
+    Non-pawns receive their piece letter; captures use ``x`` and quiet moves
+    use ``-``. Promotion notation is not added here because the history record
+    is intended as a compact display label.
+    """
     piece = record["piece"]
     start = record["start"]
     end = record["end"]
@@ -87,8 +119,86 @@ def _move_label(record: MoveRecord) -> str:
     return f"{name}{origin}{separator}{destination}"
 
 
+def _algebraic_square(position: tuple[int, int]) -> str:
+    """
+    Translate matrix row/column coordinates into a file/rank square label.
+
+    The board matrix has row zero at rank eight, so rank conversion reverses
+    the row index while file conversion maps columns directly from ``a``.
+    """
+    row, col = position
+    return f"{chr(ord('a') + col)}{8 - row}"
+
+
+def _analysis_move_label(
+    board,
+    start: tuple[int, int],
+    end: tuple[int, int],
+    promotion: str | None = None,
+) -> str:
+    """
+    Format an analysis move with piece name, capture marker, and promotion.
+
+    Reads the mover and destination from the supplied position, recognizes
+    en-passant captures when the destination is empty, and raises ``ValueError``
+    if the origin does not contain a piece.
+    """
+    piece = board.board[start[0]][start[1]]
+    piece_names = {
+        "p": "Pawn",
+        "n": "Knight",
+        "b": "Bishop",
+        "r": "Rook",
+        "q": "Queen",
+        "k": "King",
+    }
+    if piece is None:
+        raise ValueError(f"No piece at analysis move origin {start}")
+    is_capture = board.board[end[0]][end[1]] is not None
+    if not is_capture and piece.piece_type == "p" and board.last_move is not None:
+        is_capture = board.is_en_passant(piece, start, end, board.last_move)
+    separator = "x" if is_capture else "-"
+    label = (
+        f"{piece_names[piece.piece_type]} "
+        f"{_algebraic_square(start)}{separator}{_algebraic_square(end)}"
+    )
+    if promotion:
+        label += f"={piece_names[promotion]}"
+    return label
+
+
+def _analysis_line_label(board, line: tuple[SearchMove, ...]) -> str:
+    """
+    Render a principal variation as piece-named moves from its initial position.
+
+    Replays each move on a private board clone so later labels see the correct
+    pieces, captures, en-passant state, and promotion result; the live board is
+    never changed.
+    """
+    line_board = board.clone()
+    labels = []
+    for start, end, promotion in line[:6]:
+        labels.append(_analysis_move_label(line_board, start, end, promotion))
+        piece = line_board.board[start[0]][start[1]]
+        if piece is None:
+            raise ValueError(f"No piece at principal-variation origin {start}")
+        line_board.move_piece(
+            piece,
+            start,
+            end,
+            line_board.last_move,
+            promotion_choice=promotion,
+        )
+    return " ".join(labels)
+
+
 def draw_board_coordinates(screen: pygame.Surface, flipped: bool) -> None:
-    """Draw file/rank labels outside the board in the current orientation."""
+    """
+    Paint algebraic file and rank labels around the board's visible perimeter.
+
+    Labels reverse consistently with the board when the view is flipped and
+    are kept outside the 8x8 squares as orientation cues.
+    """
     font = _fit_font(max(14, SQUARE_SIZE // 6), bold=True)
     for screen_index in range(8):
         file_index = 7 - screen_index if flipped else screen_index
@@ -100,7 +210,10 @@ def draw_board_coordinates(screen: pygame.Surface, flipped: bool) -> None:
         _text(
             screen,
             file_label,
-            (x + SQUARE_SIZE - font.size(file_label)[0] - 4, BOARD_OFFSET_Y + BOARD_SIZE + 2),
+            (
+                x + SQUARE_SIZE - font.size(file_label)[0] - 4,
+                BOARD_OFFSET_Y + BOARD_SIZE + 2,
+            ),
             font,
             MUTED_TEXT,
         )
@@ -118,17 +231,25 @@ def draw_game_hud(
     board,
     turn: str,
     game_mode: str,
-    move_history: List[MoveRecord],
+    move_history: list[MoveRecord],
     ai_thinking: bool,
     flipped: bool,
-    analysis_score: Optional[int] = None,
-    analysis_move: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
+    analysis_score: int | None = None,
+    analysis_move: tuple[tuple[int, int], tuple[int, int]] | None = None,
     analysis_depth: int = 0,
     analysis_nodes: int = 0,
     analysis_pending: bool = False,
     position_notice: str = "",
+    analysis_top_moves: tuple[SearchLine, ...] = (),
+    analysis_line: tuple[SearchMove, ...] = (),
 ) -> ButtonMap:
-    """Draw turn status, captured pieces, recent moves, and click targets."""
+    """
+    Render the board-side panel and return named rectangles for its controls.
+
+    Displays mode/status, Study or CVC evaluation, candidate/main lines,
+    captures, recent move history, and action buttons. The controller consumes
+    the returned hitboxes to process clicks; this function handles drawing only.
+    """
     screen.fill((20, 24, 30))
     draw_board_coordinates(screen, flipped)
 
@@ -178,9 +299,7 @@ def draw_game_hud(
         analyze_label = (
             "Analyzing position..."
             if analysis_pending
-            else "Analyze position"
-            if analysis_score is None
-            else "Analyze again"
+            else "Analyze position" if analysis_score is None else "Analyze again"
         )
         _draw_button(screen, analysis_button, analyze_label, mouse_pos)
         buttons["analyze"] = analysis_button
@@ -212,19 +331,82 @@ def draw_game_hud(
             )
         if analysis_score is not None and analysis_move is not None:
             start, end = analysis_move
-            best_move = (
-                f"Best: {chr(ord('a') + start[1])}{8 - start[0]}-"
-                f"{chr(ord('a') + end[1])}{8 - end[0]}"
+            best_promotion = (
+                analysis_top_moves[0].promotion
+                if analysis_top_moves and analysis_top_moves[0].move == analysis_move
+                else None
             )
-            details = f"{best_move}  |  depth {analysis_depth}  |  {analysis_nodes} nodes"
+            best_move = _analysis_move_label(board, start, end, best_promotion)
+            details = (
+                f"Best: {best_move}  |  depth {analysis_depth}  |  "
+                f"{analysis_nodes} nodes"
+            )
         elif analysis_pending:
             details = "The search runs in the background."
         elif analysis_score is not None:
             details = "No legal move to suggest."
         else:
-            details = "Ask for analysis when you want it."
+            details = "Live analysis starts automatically."
         _text(screen, details, (left, bar_y + 48), small_font, max_width=width)
-        y += 132
+        if analysis_top_moves:
+            move_labels = []
+            for index, line in enumerate(analysis_top_moves[:3], start=1):
+                start, end = line.move
+                move_label = _analysis_move_label(board, start, end, line.promotion)
+                move_labels.append(f"{index}. {move_label} {line.score / 100:+.2f}")
+            _text(
+                screen,
+                "  ".join(move_labels),
+                (left, bar_y + 70),
+                small_font,
+                max_width=width,
+            )
+        if analysis_line:
+            _text(
+                screen,
+                "Line: " + _analysis_line_label(board, analysis_line),
+                (left, bar_y + 92),
+                small_font,
+                MUTED_TEXT,
+                width,
+            )
+        y += 174
+    elif game_mode == "cvc":
+        score_text = (
+            f"White {analysis_score / 100:+.2f}"
+            if analysis_score is not None
+            else "Waiting for first search"
+        )
+        _text(screen, "Evaluation", (left, y), small_font, MUTED_TEXT)
+        _text(
+            screen,
+            score_text,
+            (right - small_font.size(score_text)[0], y),
+            small_font,
+            ACCENT,
+        )
+        bar = pygame.Rect(left, y + 24, width, 18)
+        pygame.draw.rect(screen, (24, 28, 34), bar, border_radius=6)
+        fraction = (
+            0.5
+            if analysis_score is None
+            else 0.5 + max(-800, min(800, analysis_score)) / 1600
+        )
+        white_width = int(bar.width * fraction)
+        if white_width:
+            pygame.draw.rect(
+                screen,
+                (226, 230, 235),
+                pygame.Rect(bar.x, bar.y, white_width, bar.height),
+                border_radius=6,
+            )
+        detail = (
+            f"Depth {analysis_depth}  |  {analysis_nodes} nodes"
+            if analysis_score is not None
+            else "Evaluation updates after each move."
+        )
+        _text(screen, detail, (left, y + 50), small_font, MUTED_TEXT, width)
+        y += 82
 
     pygame.draw.line(screen, (69, 79, 91), (left, y), (right, y), 1)
     _text(screen, "CAPTURES", (left, y + 12), body_font)
@@ -241,9 +423,7 @@ def draw_game_hud(
         _text(screen, f"{owner}:", (left, row_y + 3), small_font, MUTED_TEXT)
         icon_x = left + 66
         for captured in captured_by[color]:
-            image = _scaled_piece(
-                f"{captured.color}{captured.piece_type}", icon_size
-            )
+            image = _scaled_piece(f"{captured.color}{captured.piece_type}", icon_size)
             if icon_x + icon_size > right:
                 break
             screen.blit(image, (icon_x, row_y))
@@ -306,8 +486,16 @@ def draw_ai_settings(
     selected_index: int,
     theme: str,
     notice: str,
-) -> Tuple[SettingButtons, pygame.Rect, pygame.Rect]:
-    """Draw the modal AI tuning panel and return its clickable +/- controls."""
+    computer_profiles: dict[str, AISettings] | None = None,
+    selected_computer_color: str = "w",
+) -> tuple[SettingButtons, pygame.Rect, pygame.Rect]:
+    """
+    Paint an AI profile editor and return setting, theme, and close hitboxes.
+
+    CVC mode exposes separate White/Black profile tabs. Search limits and
+    heuristic weights are shown with controls whose rectangles map to the
+    controller's keyboard/mouse adjustment logic.
+    """
     overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
     overlay.fill((8, 11, 16, 205))
     screen.blit(overlay, (0, 0))
@@ -321,11 +509,16 @@ def draw_ai_settings(
 
     left = card.x + 32
     right = card.right - 32
-    title_font = fit_font("Computer player settings", right - left - 72, 32, 16, True)
+    title = (
+        "Computer vs Computer settings"
+        if computer_profiles is not None
+        else "Computer player settings"
+    )
+    title_font = fit_font(title, right - left - 72, 32, 16, True)
     small_font = _fit_font(16)
     close_rect = pygame.Rect(right - 42, card.y + 20, 42, 38)
     _draw_button(screen, close_rect, "X", pygame.mouse.get_pos())
-    _text(screen, "Computer player settings", (left, card.y + 24), title_font)
+    _text(screen, title, (left, card.y + 24), title_font)
     _text(
         screen,
         "Depth and time cap search; weights tune evaluation.",
@@ -344,6 +537,17 @@ def draw_ai_settings(
     )
     controls: SettingButtons = {}
     row_y = card.y + 108
+    if computer_profiles is not None:
+        tab_y = card.y + 100
+        tab_width = (right - left - 8) // 2
+        for index, color in enumerate(("w", "b")):
+            rect = pygame.Rect(left + index * (tab_width + 8), tab_y, tab_width, 32)
+            label = "White AI" if color == "w" else "Black AI"
+            _draw_button(screen, rect, label, pygame.mouse.get_pos())
+            if color == selected_computer_color:
+                pygame.draw.rect(screen, ACCENT, rect, width=2, border_radius=8)
+            controls[f"profile_{color}"] = (rect, rect)
+        row_y = card.y + 140
     footer_y = card.bottom - 26
     notice_height = 30 if notice else 8
     theme_height = 36
@@ -418,7 +622,12 @@ def draw_ai_settings(
 
 
 def draw_quick_help(screen: pygame.Surface) -> pygame.Rect:
-    """Draw a compact, dismissible guide without blocking the game loop."""
+    """
+    Draw the in-game controls overlay and return its close-button rectangle.
+
+    The guide is a non-blocking visual layer; the controller remains responsible
+    for deciding which input closes it and for restoring the underlying HUD.
+    """
     overlay = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
     overlay.fill((8, 11, 16, 205))
     screen.blit(overlay, (0, 0))
@@ -429,21 +638,7 @@ def draw_quick_help(screen: pygame.Surface) -> pygame.Rect:
     body_font = _fit_font(max(15, min(20, card.height // 25)))
     left, top = card.x + 32, card.y + 26
     _text(screen, "Quick guide", (left, top), title_font)
-    instructions = "\n".join((
-        "Click a piece, then click a highlighted destination.",
-        "You can also drag a piece onto its destination.",
-        "Green dots are moves; red dots are captures.",
-        "Pawn promotion lets you choose a piece.",
-        "Study mode includes an always-visible evaluation bar and on-demand analysis.",
-        "The score is from White's perspective; suggestions never auto-play.",
-        "",
-        "F       Flip the board",
-        "S       Show or hide legal-move hints",
-        "C / V   Undo / redo",
-        "O       Tune and save computer-player settings",
-        "F1      Open or close this guide",
-        "Escape  Quit",
-    ))
+    instructions = "Click a piece, then click a highlighted destination.\nYou can also drag a piece onto its destination.\nRight-drag draws arrows; right-click marks squares; left-click clears marks.\nGreen dots are moves; red dots are captures.\nPawn promotion lets you choose a piece.\nStudy mode continuously analyzes and shows three candidate moves.\nThe score is from White's perspective; suggestions never auto-play.\n\nF       Flip the board\nS       Show or hide legal-move hints\nC / V   Undo / redo\nO       Tune and save computer-player settings (separate CVC profiles)\nF1      Open or close this guide\nEscape  Quit"
     content_width = card.width - 64
     content_top = top + 60
     content_bottom = card.bottom - 72

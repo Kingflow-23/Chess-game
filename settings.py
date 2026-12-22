@@ -63,5 +63,5 @@ scale_factor = 0.8
 
 piece_size = int(SQUARE_SIZE * scale_factor)
 
-for key in PIECES:
-    PIECES[key] = pygame.transform.scale(PIECES[key], (piece_size, piece_size))
+for key, image in PIECES.items():
+    PIECES[key] = pygame.transform.scale(image, (piece_size, piece_size))

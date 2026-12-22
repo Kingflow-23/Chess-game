@@ -87,9 +87,11 @@ move also remove and restore that separate pawn.
 
 ### Promotion
 
-A pawn reaching its last rank becomes a queen in AI search. In a human game,
-the controller pauses for a mouse-selected queen, rook, bishop, or knight.
-Undo remembers the original pawn so it restores the pre-promotion position.
+Each promotion destination expands into four independent search moves:
+queen, rook, bishop, and knight. The choice is applied and undone as part of
+the search state, so tactical underpromotions can be selected. In a human
+game, the controller pauses for a mouse-selected piece. Undo remembers the
+original pawn so it restores the pre-promotion position.
 
 ## Applying a move and preserving history
 
@@ -180,7 +182,10 @@ combined and rounded to an integer before being returned.
 `AISettings` is a frozen, validated value object. The in-game Settings panel
 changes one value at a time; each change creates a new settings object and
 writes versioned JSON immediately. The next AI search uses that snapshot; an
-already-running search is not mutated mid-tree.
+already-running search is not mutated mid-tree. In Computer vs Computer, the
+White and Black tabs have independent settings stored in
+`ai_settings_white.json` and `ai_settings_black.json` beside the shared
+settings file.
 
 | Setting | Default | Allowed range | What it changes |
 | --- | ---: | ---: | --- |
@@ -195,6 +200,12 @@ search gives the same evaluation more opportunities to compare lines; a
 weight changes which positions the evaluator prefers. Raising time/depth can
 make the AI stronger but increase how long a result takes. The Pygame loop
 remains responsive because search runs on a worker thread.
+
+Draws score zero. Consequently, a losing side prefers a draw to a loss, while
+a side with a winning score avoids a draw when it can keep the advantage. The
+search receives the game's prior repetition counts and half-move clock, so it
+can recognize repetition and 50-move-rule draws rather than treating those
+positions as ordinary continuations.
 
 Settings are stored outside the repository in a platform user configuration
 directory:
@@ -247,7 +258,9 @@ available. If the time budget is too short to finish depth 1, the result falls
 back to the first move in the ordered legal-move list and a static evaluation.
 
 `SearchResult` reports the chosen move, score, last completed depth, and node
-count. `get_best_move` remains the move-only convenience API used by the game.
+count. It also retains the selected promotion piece and can include three
+independently scored root moves with their principal variations. `get_best_move`
+remains the move-only convenience API.
 Explicit depth/time overrides are validated against the same supported bounds
 as the settings panel.
 
@@ -288,11 +301,11 @@ This keeps allocation and copying down while preserving the original state.
 
 ## Study mode
 
-Study mode has an always-visible evaluation bar and an **Analyze position**
-button for on-demand engine analysis. It does not automatically play the
-suggested move. When a checkmate or draw occurs, Study mode leaves the position
-on screen so it can still be analyzed or undone; ordinary match modes show the
-result screen and stop the game loop.
+Study mode has an always-visible evaluation bar and automatically analyzes
+the current position. It does not play the suggested move. When a checkmate or
+draw occurs, Study mode leaves the position on screen so it can still be
+analyzed or undone; ordinary match modes show the result screen and stop the
+game loop.
 
 1. The controller snapshots the current position key and side to move.
 2. It creates a separate `ComputerPlayer` with the current settings.
@@ -302,10 +315,21 @@ result screen and stop the game loop.
 5. When complete, the controller compares the saved key and side with the live
    board. If either changed, the result is stale and is discarded.
 6. A current result is converted to White's perspective. The HUD shows a
-   bounded advantage bar, numeric score, searched depth/node count, and best
-   move. The board marks the suggested origin/destination with a blue arrow.
+   bounded advantage bar, numeric score, searched depth/node count, the top
+   three moves, and the principal variation. The board marks each candidate
+   with a distinct arrow.
    Terminal positions with no legal move still return a terminal score and
    naturally have no suggested move.
+7. The worker sends a progress result after each fully completed depth. The UI
+   drains those updates on its own thread; it never schedules a second search
+   merely because one depth completed. The single search ends at the configured
+   depth or time limit. A changed position invalidates the queued updates.
+
+Computer vs Computer uses the same White-perspective evaluation bar, updated
+from each completed move search. Its White/Black profile settings are
+independent. Right-dragging draws a yellow arrow, right-clicking toggles a
+yellow square highlight, and a left click clears annotations before normal
+board input.
 
 The score bar is centered at equality; it saturates visually at plus/minus
 800 internal points so extreme values remain readable. The number remains
@@ -318,7 +342,9 @@ The app starts fullscreen. The board and panel fit the desktop dimensions;
 board themes alter square colors only. The HUD shows turn/status, captures,
 recent moves, and mouse-accessible controls. Its compact move list uses
 coordinate notation (for example `1. e2-e4`), not SAN/PGN. See [SETUP.md](SETUP.md)
-for the single player-facing controls reference.
+for the single player-facing controls reference. The Python source contains
+function-level docstrings explaining responsibilities, inputs, outputs, state
+changes, and important behavioral constraints.
 
 ## Deliberate limits
 

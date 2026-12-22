@@ -1,5 +1,4 @@
 from abc import ABC, abstractmethod
-from typing import Dict, List, Tuple, Optional
 
 import pygame
 
@@ -47,8 +46,8 @@ class Piece(ABC):
     def valid_moves(
         self,
         board,
-        last_move: Optional[Tuple["Piece", Tuple[int, int], Tuple[int, int]]] = None,
-    ) -> List[Tuple[int, int]]:
+        last_move: tuple["Piece", tuple[int, int], tuple[int, int]] | None = None,
+    ) -> list[tuple[int, int]]:
         """
         Returns a list of valid moves for the piece.
 
@@ -65,11 +64,9 @@ class Piece(ABC):
     def safe_moves(
         self,
         board,
-        moves: List[Tuple[int, int]],
-        special_captures: Optional[
-            Dict[Tuple[int, int], Tuple[int, int]]
-        ] = None,
-    ) -> List[Tuple[int, int]]:
+        moves: list[tuple[int, int]],
+        special_captures: dict[tuple[int, int], tuple[int, int]] | None = None,
+    ) -> list[tuple[int, int]]:
         """
         Filter out moves that would put the King in check.
 
@@ -111,9 +108,9 @@ class Piece(ABC):
             # Revert move
             board.board[original_position[0]][original_position[1]] = self
             if captured_position != move:
-                board.board[captured_position[0]][captured_position[1]] = (
-                    special_captured_piece
-                )
+                board.board[captured_position[0]][
+                    captured_position[1]
+                ] = special_captured_piece
             board.board[end_row][end_col] = target_piece
             self.row, self.col = original_position
 
@@ -164,6 +161,13 @@ class Pawn(Piece):
     """
 
     def __init__(self, row, col, color):
+        """
+        Initialize a pawn and derive its forward direction from its color.
+
+        White advances toward decreasing rows and starts on row six; Black
+        advances toward increasing rows and starts on row one. The starting row
+        controls eligibility for a two-square advance.
+        """
         super().__init__(row, col, color, "p")
         self.direction = -1 if color == "w" else 1
         self.start_row = 6 if color == "w" else 1
@@ -199,13 +203,12 @@ class Pawn(Piece):
         # Capture diagonally.
         for side_col in [self.col - 1, self.col + 1]:
             if (
-                0 <= side_col < 8 and 0 <= forward_row < 8
-            ):  # Ensure forward_row is within bounds
-                if (
-                    board.board[forward_row][side_col]
-                    and board.board[forward_row][side_col].color != self.color
-                ):
-                    moves.append((forward_row, side_col))
+                0 <= side_col < 8
+                and 0 <= forward_row < 8
+                and board.board[forward_row][side_col]
+                and board.board[forward_row][side_col].color != self.color
+            ):
+                moves.append((forward_row, side_col))
 
         en_passant_captures = {}
         if last_move:
@@ -229,15 +232,29 @@ class Pawn(Piece):
 
 class Rook(Piece):
     """
-    Represents a Rook piece.
+    Represents a rook, whose unobstructed moves follow ranks and files.
+
+    Friendly pieces block movement; an opposing piece can be captured only as
+    the first occupied square along a ray. King-safety filtering is applied
+    before candidate destinations are returned.
     """
 
     def __init__(self, row, col, color):
+        """
+        Initialize the base piece state and load the rook's color-specific sprite.
+
+        Movement rules are implemented separately by ``valid_moves``; this
+        constructor records the board location and identity used by the board.
+        """
         super().__init__(row, col, color, "r")
 
     def valid_moves(self, board, last_move=None):
         """
-        Computes the valid moves for the rook.
+        Generate rook destinations along unobstructed ranks and files.
+
+        ``last_move`` is accepted to match the shared piece interface but does
+        not affect rook movement. The common safety filter removes moves that
+        would expose this side's king.
 
         Returns:
             list[tuple[int, int]]: A list of valid moves for the rook.
@@ -263,15 +280,28 @@ class Rook(Piece):
 
 class Knight(Piece):
     """
-    Represents a Knight piece with its unique movement pattern.
+    Represents a knight, which jumps in an L shape and ignores intervening pieces.
+
+    Destinations outside the board and squares occupied by friendly pieces are
+    excluded, then the common king-safety filter removes pinned-piece moves.
     """
 
     def __init__(self, row, col, color):
+        """
+        Initialize the base piece state and load the knight's color-specific sprite.
+
+        Movement rules are implemented separately by ``valid_moves``; this
+        constructor records the board location and identity used by the board.
+        """
         super().__init__(row, col, color, "n")
 
     def valid_moves(self, board, last_move=None):
         """
-        Computes the valid moves for the knight.
+        Generate on-board L-shaped knight destinations not occupied by allies.
+
+        ``last_move`` is accepted to match the shared piece interface but does
+        not affect knight movement. The common safety filter removes moves that
+        would expose this side's king.
 
         Returns:
             list[tuple[int, int]]: A list of valid moves for the knight.
@@ -302,15 +332,28 @@ class Knight(Piece):
 
 class Bishop(Piece):
     """
-    Represents a Bishop piece that moves diagonally.
+    Represents a bishop, which travels along unobstructed diagonal rays.
+
+    A bishop may capture the first opposing piece on a ray but cannot continue
+    beyond it; candidate moves are subsequently filtered for king safety.
     """
 
     def __init__(self, row, col, color):
+        """
+        Initialize the base piece state and load the bishop's color-specific sprite.
+
+        Movement rules are implemented separately by ``valid_moves``; this
+        constructor records the board location and identity used by the board.
+        """
         super().__init__(row, col, color, "b")
 
     def valid_moves(self, board, last_move=None):
         """
-        Computes the valid moves for the bishop.
+        Generate bishop destinations along unobstructed diagonal rays.
+
+        ``last_move`` is accepted to match the shared piece interface but does
+        not affect bishop movement. The common safety filter removes moves that
+        would expose this side's king.
 
         Returns:
             list[tuple[int, int]]: A list of valid moves for the bishop.
@@ -336,13 +379,29 @@ class Bishop(Piece):
 
 class Queen(Piece):
     """
-    Represents a Queen piece, combining Rook and Bishop movements.
+    Represents a queen, combining rook-like rank/file rays and bishop-like
+    diagonal rays. Each ray stops at its first occupied square, permitting a
+    capture only when that piece is an opponent; common king-safety filtering
+    then removes illegal destinations.
     """
 
     def __init__(self, row, col, color):
+        """
+        Initialize the base piece state and load the queen's color-specific sprite.
+
+        Movement rules are implemented separately by ``valid_moves``; this
+        constructor records the board location and identity used by the board.
+        """
         super().__init__(row, col, color, "q")
 
     def valid_moves(self, board, last_move=None):
+        """
+        Generate queen destinations along all eight orthogonal/diagonal rays.
+
+        ``last_move`` is unused because queen movement has no en-passant rule.
+        The shared safety filter excludes moves that leave this side's king
+        attacked.
+        """
         moves = []
 
         # Use the Queen's position to simulate Rook and Bishop moves
@@ -374,13 +433,32 @@ class Queen(Piece):
 
 class King(Piece):
     """
-    Represents a King piece that moves one step in any direction.
+    Represents a king, the piece whose safety constrains every legal move.
+
+    Ordinary destinations are adjacent squares not occupied by a friendly
+    piece. The board supplies castling destinations when available, and
+    king-safety filtering rejects attacked squares.
     """
 
     def __init__(self, row, col, color):
+        """
+        Initialize the base piece state and load the king's color-specific sprite.
+
+        Movement rules are implemented separately by ``valid_moves``; this
+        constructor records the board location and identity used by the board.
+        """
         super().__init__(row, col, color, "k")
 
     def valid_moves(self, board, last_move=None):
+        """
+        Generate legal adjacent steps and any currently available castling moves.
+
+        ``last_move`` is accepted for the common piece interface; king movement
+        and castling eligibility are derived from board state instead.
+        Castling eligibility is delegated to the board, which checks rights,
+        path occupancy, and attacked squares. The common filter validates
+        king safety for all generated destinations.
+        """
         moves = []
         directions = [
             (1, 0),
@@ -397,13 +475,13 @@ class King(Piece):
             r, c = self.row + d_row, self.col + d_col
             if 0 <= r < 8 and 0 <= c < 8:
                 target = board.board[r][c]
-                if target is None or (
-                    target.color != self.color and not isinstance(target, King)
-                ):
-                    if not board.is_check_after_move(self, (r, c)):
-                        moves.append((r, c))
+                if (
+                    target is None
+                    or (target.color != self.color and not isinstance(target, King))
+                ) and not board.is_check_after_move(self, (r, c)):
+                    moves.append((r, c))
 
-        # ✅ Check for castling rights
+        # Add castling destinations only when the board grants them.
         castling = board.can_castle(
             self.color
         )  # Get dict {"kingside": True/False, "queenside": True/False}

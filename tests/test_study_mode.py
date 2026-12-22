@@ -13,6 +13,7 @@ from tests.helpers import empty_board
 
 
 def new_study_game():
+    """Create a minimal Study controller with an isolated, low-cost search worker."""
     game = Game.__new__(Game)
     game.board = Board()
     game.turn = "w"
@@ -25,7 +26,10 @@ def new_study_game():
 
 
 class StudyModeTests(unittest.TestCase):
+    """Check asynchronous Study analysis, stale-result rejection, and terminal review."""
+
     def test_analysis_is_asynchronous_and_returns_a_white_perspective_score(self):
+        """Complete background analysis and expose its score from White's perspective."""
         game = new_study_game()
         self.addCleanup(game.ai_executor.shutdown, wait=True)
 
@@ -39,6 +43,7 @@ class StudyModeTests(unittest.TestCase):
         self.assertEqual(game.board.position_key("w"), game.analysis_position)
 
     def test_analysis_of_a_stale_turn_is_discarded(self):
+        """Discard completed analysis when the side to move changed during the search."""
         game = new_study_game()
         self.addCleanup(game.ai_executor.shutdown, wait=True)
 
@@ -50,7 +55,41 @@ class StudyModeTests(unittest.TestCase):
         self.assertIsNone(game.analysis_white_score)
         self.assertIsNone(game.analysis_best_move)
 
+    def test_analysis_runs_to_configured_depth_without_restarting_same_position(self):
+        """Finish one iterative search at configured depth without scheduling a restart."""
+        game = new_study_game()
+        self.addCleanup(game.ai_executor.shutdown, wait=True)
+        game.board = empty_board((7, 7), (0, 0))
+        game.ai_settings = AISettings(max_depth=2, time_limit=1.0)
+        game.initialize_game_state()
+
+        game.start_position_analysis()
+        completed_search = game.analysis_future
+        completed_search.result(timeout=3)
+        game.finish_position_analysis()
+
+        self.assertEqual(game.analysis_depth, 2)
+        self.assertIsNone(game.analysis_future)
+        self.assertEqual(game.analysis_position, game.board.position_key(game.turn))
+
+    def test_search_iterations_are_published_to_study_state(self):
+        """Publish intermediate completed-depth updates while the search is running."""
+        game = new_study_game()
+        self.addCleanup(game.ai_executor.shutdown, wait=True)
+        game.board = empty_board((7, 7), (0, 0))
+        game.ai_settings = AISettings(max_depth=2, time_limit=1.0)
+        game.initialize_game_state()
+
+        game.start_position_analysis()
+        game.analysis_future.result(timeout=3)
+        game.publish_analysis_progress()
+
+        self.assertGreaterEqual(game.analysis_depth, 1)
+        self.assertIsNotNone(game.analysis_white_score)
+        game.finish_position_analysis()
+
     def test_checkmate_remains_open_for_study_and_analysis(self):
+        """Keep a terminal checkmate position reviewable and return its terminal score."""
         game = new_study_game()
         self.addCleanup(game.ai_executor.shutdown, wait=True)
         game.board = empty_board((7, 7), (5, 5))

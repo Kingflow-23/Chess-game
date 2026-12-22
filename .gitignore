@@ -1,10 +1,19 @@
-# Uninteresting folders 
-Lib/
-share/
-Scripts/
-Include/
+# Python bytecode and caches
 __pycache__/
+*.py[cod]
+.pytest_cache/
 
-# Uninteresting files
+# Virtual environments
+.venv/
+venv/
+env/
+Lib/
+Include/
+Scripts/
+share/
 pyvenv.cfg
+
+# Editors and notebooks
+.vscode/
+.ipynb_checkpoints/
 test.ipynb

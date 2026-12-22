@@ -6,7 +6,7 @@ import os
 import platform
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import ClassVar, Dict, Optional, Tuple
+from typing import ClassVar
 
 
 @dataclass(frozen=True)
@@ -23,14 +23,14 @@ class AISettings:
     positional_weight: float = 1.0
     pawn_structure_weight: float = 1.0
 
-    RANGES: ClassVar[Dict[str, Tuple[float, float]]] = {
+    RANGES: ClassVar[dict[str, tuple[float, float]]] = {
         "max_depth": (1, 8),
         "time_limit": (0.1, 3.0),
         "material_weight": (0.5, 2.0),
         "positional_weight": (0.5, 2.0),
         "pawn_structure_weight": (0.0, 2.0),
     }
-    STEPS: ClassVar[Dict[str, float]] = {
+    STEPS: ClassVar[dict[str, float]] = {
         "max_depth": 1,
         "time_limit": 0.05,
         "material_weight": 0.1,
@@ -39,8 +39,15 @@ class AISettings:
     }
 
     def __post_init__(self) -> None:
+        """
+        Validate all configured search limits and heuristic multipliers.
+
+        Depth must be an integer (not a boolean); numeric values must be finite
+        and within their setting-specific ranges. Invalid profiles fail early
+        so persisted values cannot silently weaken or break a search.
+        """
         if isinstance(self.max_depth, bool) or not isinstance(self.max_depth, int):
-            raise ValueError("max_depth must be an integer")
+            raise TypeError("max_depth must be an integer")
         self._validate_range("max_depth", self.max_depth)
 
         for field in (
@@ -53,15 +60,26 @@ class AISettings:
 
     @classmethod
     def _validate_range(cls, name: str, value: float) -> None:
+        """
+        Enforce the declared numeric type and inclusive bounds for one setting.
+
+        Raises ``ValueError`` for booleans, non-numbers, NaN/infinity, and values
+        outside ``RANGES``; callers use this for both construction and tuning.
+        """
         lower, upper = cls.RANGES[name]
         if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"{name} must be a number")
+            raise TypeError(f"{name} must be a number")
         if not math.isfinite(value) or not lower <= value <= upper:
             raise ValueError(f"{name} must be between {lower} and {upper}")
 
     @classmethod
     def config_path(cls) -> Path:
-        """Return the platform's user-level configuration file path."""
+        """
+        Locate the per-user AI settings file without writing to the repository.
+
+        Uses AppData on Windows, Application Support on macOS, and XDG config
+        home (or ``~/.config``) on other platforms.
+        """
         operating_system = platform.system()
         if operating_system == "Windows":
             base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
@@ -78,8 +96,14 @@ class AISettings:
         return base / "handmade-chess" / "ai_settings.json"
 
     @classmethod
-    def load(cls, path: Optional[Path] = None) -> "AISettings":
-        """Load settings, using defaults only when the file does not exist."""
+    def load(cls, path: Path | None = None) -> "AISettings":
+        """
+        Read and validate a versioned JSON profile, defaulting only if absent.
+
+        Malformed JSON, unsupported versions, unknown keys, and invalid values
+        raise an explanatory ``ValueError`` rather than hiding configuration
+        errors. ``path`` permits isolated profiles and tests.
+        """
         config_file = path or cls.config_path()
         try:
             data = json.loads(config_file.read_text(encoding="utf-8"))
@@ -108,10 +132,17 @@ class AISettings:
         try:
             return cls(**values)
         except (TypeError, ValueError) as error:
-            raise ValueError(f"Invalid AI settings in {config_file}: {error}") from error
+            raise ValueError(
+                f"Invalid AI settings in {config_file}: {error}"
+            ) from error
 
-    def save(self, path: Optional[Path] = None) -> None:
-        """Write settings as readable JSON, creating the parent directory."""
+    def save(self, path: Path | None = None) -> None:
+        """
+        Persist this validated profile as stable, human-readable versioned JSON.
+
+        Creates missing parent directories and appends a newline. A supplied
+        path supports per-color CVC profiles and temporary test locations.
+        """
         config_file = path or self.config_path()
         config_file.parent.mkdir(parents=True, exist_ok=True)
         data = {"version": 1, **asdict(self)}

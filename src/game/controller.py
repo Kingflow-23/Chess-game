@@ -1,9 +1,10 @@
-import sys
-import random
 import math
+import random
+import sys
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
-from typing import List, Tuple, Optional, Any
+from queue import Empty, SimpleQueue
+from typing import Any
 
 import pygame
 
@@ -29,14 +30,34 @@ from src.game.history import MoveRecord
 from src.game.hud import draw_ai_settings, draw_game_hud, draw_quick_help
 from src.game.screens import draw_endgame_screen, draw_help_screen
 from src.game.text import fit_font, fit_text
-from src.players import AISettings, ComputerPlayer
+from src.players import AISettings, ComputerPlayer, SearchLine, SearchResult
+
+MODE_OPTIONS = (
+    ("1", "Player vs Player", "Two people, one board", "pvp"),
+    ("2", "Player vs Computer", "Play against the handmade AI", "pvc"),
+    ("3", "Study mode", "Study with live evaluation and candidate lines", "study"),
+    ("4", "Computer vs Computer", "Watch two local AI players", "cvc"),
+    ("5", "Help and controls", "Learn the mouse controls and rules", "help"),
+)
 
 
 class Game:
+    """Own the Pygame session, chess position, UI state, and asynchronous AI work.
+
+    The controller routes input to the board or modal panels, updates history
+    and match state, and renders screens. Worker threads receive board clones;
+    only the main thread applies moves or publishes results to the interface.
+    """
+
     def __init__(self):
         """
-        Initializes the game, sets up the display, and creates the board.
-        Also sets the initial game state, including which player's turn it is.
+        Construct the application controller and initialize its long-lived resources.
+
+        Creates the fullscreen Pygame display and initial board, loads the shared
+        AI profile plus optional color-specific CVC profiles, initializes worker
+        futures and match counters, then displays the mode-selection screen.
+        Search work runs on a dedicated executor; live boards remain owned by
+        the Pygame thread and are copied before being passed to workers.
         """
         self.screen = pygame.display.set_mode(
             (SCREEN_WIDTH, SCREEN_HEIGHT), pygame.FULLSCREEN
@@ -44,6 +65,14 @@ class Game:
         pygame.display.set_caption(GAME_TITLE)
         self.board = Board()
         self.ai_settings = AISettings.load()
+        self.cvc_settings = {"w": self.ai_settings, "b": self.ai_settings}
+        for color, name in (("w", "white"), ("b", "black")):
+            profile_path = AISettings.config_path().with_name(
+                f"ai_settings_{name}.json"
+            )
+            if profile_path.exists():
+                self.cvc_settings[color] = AISettings.load(profile_path)
+        self.selected_cvc_color = "w"
         self.active_panel = None
         self.settings_controls = {}
         self.settings_theme_rect = None
@@ -64,16 +93,22 @@ class Game:
         previous_search = getattr(self, "ai_future", None)
         if previous_search and previous_search.cancel():
             previous_search = None
-        self.ai_future: Optional[Future] = previous_search
-        self.ai_search_position: Optional[str] = None
-        self.ai_search_color: Optional[str] = None
-        self.analysis_future: Optional[Future] = None
-        self.analysis_position: Optional[str] = None
-        self.analysis_turn: Optional[str] = None
-        self.analysis_white_score: Optional[int] = None
+        self.ai_future: Future | None = previous_search
+        self.ai_search_position: str | None = None
+        self.ai_search_color: str | None = None
+        self.analysis_future: Future | None = None
+        self.analysis_updates = SimpleQueue()
+        self.analysis_position: str | None = None
+        self.analysis_turn: str | None = None
+        self.analysis_white_score: int | None = None
         self.analysis_best_move = None
         self.analysis_depth = 0
         self.analysis_nodes = 0
+        self.analysis_top_moves = ()
+        self.analysis_line = ()
+        self.cvc_white_score = None
+        self.cvc_depth = 0
+        self.cvc_nodes = 0
         self.study_notice = ""
 
         self.position_history = []
@@ -84,25 +119,23 @@ class Game:
 
     def setup_phase(self):
         """
-        Display fullscreen, mouse-first mode cards with matching number shortcuts.
+        Show the numbered game-mode launcher and store the selected mode.
+
+        Renders one mouse-first card for each entry in ``MODE_OPTIONS`` and
+        accepts either its click target or matching number key. The tuple is
+        also the source of keyboard/mouse mode identifiers, keeping the visible
+        order and selection behavior synchronized. Escape exits the app; F1
+        selects the help screen without starting a board match.
         """
         background = pygame.transform.scale(TITLE_BG, (WIDTH, HEIGHT))
         title_font = pygame.font.SysFont(
             "segoeui", max(32, min(76, HEIGHT // 9)), bold=True
         )
-        hint_font = pygame.font.SysFont(
-            "segoeui", max(14, min(22, HEIGHT // 32))
-        )
+        hint_font = pygame.font.SysFont("segoeui", max(14, min(22, HEIGHT // 32)))
         tagline_font = pygame.font.SysFont(
             "segoeui", max(14, min(22, HEIGHT // 32)), italic=True
         )
-        options = (
-            ("1", "Player vs Player", "Two people, one board"),
-            ("2", "Player vs Computer", "Play against the handmade AI"),
-            ("3", "Computer vs Computer", "Watch two local AI players"),
-            ("4", "Help and controls", "Learn the mouse controls and rules"),
-            ("5", "Study mode", "Study with an always-visible evaluation bar"),
-        )
+        options = MODE_OPTIONS
         button_width = min(620, WIDTH - 48)
         gap = max(6, min(13, HEIGHT // 60))
 
@@ -136,7 +169,9 @@ class Game:
             max(30, (available_height - (len(options) - 1) * gap) // len(options)),
         )
         total_height = len(options) * button_height + (len(options) - 1) * gap
-        first_y = min(first_y, max(tagline_rect.bottom + 8, footer_rect.top - 16 - total_height))
+        first_y = min(
+            first_y, max(tagline_rect.bottom + 8, footer_rect.top - 16 - total_height)
+        )
         buttons = []
         button_text = []
         for index, option in enumerate(options):
@@ -220,38 +255,36 @@ class Game:
                         self.game_mode = "help"
                         running = False
                     elif pygame.K_1 <= event.key <= pygame.K_5:
-                        self.game_mode = ("pvp", "pvc", "cvc", "help", "study")[
+                        self.game_mode = tuple(option[3] for option in options)[
                             event.key - pygame.K_1
                         ]
                         running = False
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     for rect, option in buttons:
                         if rect.collidepoint(event.pos):
-                            self.game_mode = {
-                                "Player vs Player": "pvp",
-                                "Player vs Computer": "pvc",
-                                "Computer vs Computer": "cvc",
-                                "Help and controls": "help",
-                                "Study mode": "study",
-                            }[option[1]]
+                            self.game_mode = option[3]
                             running = False
 
-    def choose_color_menu(self, screen) -> Tuple[str, str]:
+    def choose_color_menu(self, screen) -> tuple[str, str]:
         """
-        Displays an in-game menu for the player to choose their color or choose a random option.
+        Ask which color the human will play in Player-vs-Computer mode.
 
         Args:
-            screen (pygame.Surface): The game display surface.
+            screen: Display surface on which the color choices are drawn.
 
         Returns:
-            Tuple[str, str]: A tuple containing (player_color, computer_color)
-                            where each is either "w" or "b".
+            A pair ``(player_color, computer_color)`` whose values are ``"w"``
+            and ``"b"``. Selecting a color or random choice returns opposite
+            sides. Backspace sets ``return_to_menu`` and returns a placeholder
+            pair so the outer loop can reopen mode selection.
+
+        The fullscreen selector supports mouse and number-key input, while
+        Escape/quit terminates the application rather than silently choosing
+        a side.
         """
         background = pygame.transform.scale(TITLE_BG, (WIDTH, HEIGHT))
 
-        font = pygame.font.SysFont(
-            "segoeui", max(24, min(44, HEIGHT // 16)), bold=True
-        )
+        font = pygame.font.SysFont("segoeui", max(24, min(44, HEIGHT // 16)), bold=True)
         title_font = pygame.font.SysFont(
             "segoeui", max(36, min(58, HEIGHT // 13)), bold=True
         )
@@ -263,9 +296,7 @@ class Game:
         white_button = pygame.Rect(
             center_x - button_width - 12, top_y, button_width, button_height
         )
-        black_button = pygame.Rect(
-            center_x + 12, top_y, button_width, button_height
-        )
+        black_button = pygame.Rect(center_x + 12, top_y, button_width, button_height)
         random_button = pygame.Rect(
             center_x - button_width // 2,
             top_y + button_height + 24,
@@ -282,7 +313,9 @@ class Game:
             title_surface = title_font.render(
                 "Choose your color", True, (255, 255, 255)
             )
-            screen.blit(title_surface, title_surface.get_rect(center=(center_x, top_y - 58)))
+            screen.blit(
+                title_surface, title_surface.get_rect(center=(center_x, top_y - 58))
+            )
             mouse_pos = pygame.mouse.get_pos()
 
             for rect, label in (
@@ -311,7 +344,9 @@ class Game:
             hint = hint_font.render(
                 "Backspace returns to the mode menu", True, (230, 235, 240)
             )
-            screen.blit(hint, hint.get_rect(center=(center_x, random_button.bottom + 35)))
+            screen.blit(
+                hint, hint.get_rect(center=(center_x, random_button.bottom + 35))
+            )
 
             pygame.display.flip()
             clock.tick(60)
@@ -319,7 +354,7 @@ class Game:
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     pygame.quit()
-                    exit()
+                    sys.exit()
 
                 elif event.type == pygame.KEYDOWN:
                     if event.key == pygame.K_ESCAPE:
@@ -355,8 +390,12 @@ class Game:
 
     def display_help(self):
         """
-        Displays a help screen with instructions for the user on how to play the game.
-        The screen provides key controls and rules, and waits for user input to return to the main menu.
+        Display the full help page and route dismissal back to mode selection.
+
+        The screen renderer owns layout; this method owns the wait loop and
+        controller flags. A key or left click marks the current match stopped
+        and requests a return to the mode menu. Escape and window-close events
+        exit the application.
         """
         draw_help_screen(self.screen, WIDTH, HEIGHT)
 
@@ -382,9 +421,13 @@ class Game:
 
     def undo_move(self):
         """
-        Undoes the most recent move made during the game.
-        Restores the board to the state before the last move and reverts any captured pieces.
-        Also switches the turn back to the other player.
+        Reverse the newest played move and transfer it to the redo stack.
+
+        Restores piece placement, captures, promotion pawns, castling rook
+        positions/rights, en-passant victims, king coordinates, last-move
+        display state, the half-move clock, and repetition bookkeeping before
+        restoring the side to move. An empty history is a no-op. Any visible
+        Study evaluation is invalidated because it belongs to the old position.
         """
         self.clear_analysis_result()
         self.study_notice = ""
@@ -511,9 +554,13 @@ class Game:
 
     def undo_turn(self):
         """
-        Undo in PVC.
-        - If AI has already moved, undo both (AI + player).
-        - If AI hasn't moved yet, undo only the player's move.
+        Undo one human turn in Player-vs-Computer mode.
+
+        If the computer has replied, reverses both the computer move and the
+        preceding human move, and remembers that two plies must be replayed.
+        If the computer has not replied yet, reverses only the human move.
+        The ``ai_moved`` and redo-count flags are updated so redo mirrors the
+        exact undo scope.
         """
         if not self.move_history:
             return
@@ -533,10 +580,13 @@ class Game:
             self.redo_turn_moves = 1
 
     def advance_move(self):
-        """ "
-        Redoes a previously undone move by applying it to the board.
-        Handles the restoration of captured pieces, en passant, and castling if necessary.
-        Switches the turn back to the correct player after advancing the move.
+        """
+        Replay the next saved move and restore its resulting position state.
+
+        Applies the recorded piece movement and any capture, en-passant,
+        castling, or promotion behavior; restores castling rights and the
+        half-move counter; switches turns; and rebuilds position/repetition
+        history. If the redo stack is empty, the call has no effect.
         """
         self.clear_analysis_result()
         self.study_notice = ""
@@ -639,9 +689,11 @@ class Game:
 
     def redo_turn(self):
         """
-        Redo in PVC.
-        - If AI had already moved before the undo, redo both (player + AI).
-        - If AI hadn't moved yet, redo only the player's move.
+        Replay the number of plies removed by the last Player-vs-Computer undo.
+
+        A completed human/computer turn replays two moves; undoing before an
+        AI reply replays only the human move. Each ply is applied through
+        ``advance_move`` so board state and counters stay consistent.
         """
         if not self.future_moves:
             return
@@ -653,10 +705,15 @@ class Game:
         self.ai_moved = moves_to_redo == 2
         self.redo_turn_moves = 0
 
-    def ask_promotion_choice(self, pawn: Pawn, end_move: Tuple[int, int]) -> Piece:
+    def ask_promotion_choice(self, pawn: Pawn, end_move: tuple[int, int]) -> Piece:
         """
-        Opens a promotion menu next to the game window, showing promotion choices without covering the board.
-        Highlights a piece only when hovered.
+        Wait for a human to choose the piece replacing a last-rank pawn.
+
+        Draws four color-matched promotion sprites in a compact selector and
+        highlights the hovered option. Returns a newly constructed queen,
+        rook, bishop, or knight at ``end_move``. This modal handles quit events
+        but intentionally does not commit the board move; ``Board.move_piece``
+        inserts the returned piece after the selection completes.
         """
         choices = ["q", "r", "b", "n"]  # Possible promotions
         piece_classes = {"q": Queen, "r": Rook, "b": Bishop, "n": Knight}
@@ -709,13 +766,16 @@ class Game:
 
     def initialize_game_state(self) -> None:
         """
-        Initializes game state variables to their default values.
+        Reset per-position and per-match UI/history state for a fresh board.
 
-        This includes clearing move and future move histories, resetting UI flags,
-        and setting initial last move values.
+        Clears move/redo histories, selections, overlays, annotations,
+        analysis display values, and CVC evaluation. It seeds position history
+        with the current board/turn key and initializes its occurrence count
+        to one. Shared executor/future fields are created only when absent so
+        test fixtures and a still-finishing worker can be handled safely.
         """
-        self.move_history: List[MoveRecord] = []
-        self.future_moves: List[MoveRecord] = []
+        self.move_history: list[MoveRecord] = []
+        self.future_moves: list[MoveRecord] = []
         self.selected_piece = None
         self.show_valid_moves: bool = True
         self.active_panel = None
@@ -728,12 +788,18 @@ class Game:
         self.hud_controls = {}
         if not hasattr(self, "analysis_future"):
             self.analysis_future = None
+        if not hasattr(self, "analysis_position"):
+            self.analysis_position = None
+        if not hasattr(self, "analysis_turn"):
+            self.analysis_turn = None
+        if not hasattr(self, "analysis_updates"):
+            self.analysis_updates = SimpleQueue()
         self.dragging_piece: bool = False
         self.offset_x: int = 0
         self.offset_y: int = 0
         self.last_move_piece = None
-        self.last_move_start: Tuple[int, int] = (-1, -1)
-        self.last_move_end: Tuple[int, int] = (-1, -1)
+        self.last_move_start: tuple[int, int] = (-1, -1)
+        self.last_move_end: tuple[int, int] = (-1, -1)
         self.was_there_enemy: bool = False
         self.ai_moved: bool = False
         self.redo_turn_moves = 0
@@ -744,15 +810,26 @@ class Game:
         self.analysis_best_move = None
         self.analysis_depth = 0
         self.analysis_nodes = 0
+        self.analysis_top_moves = ()
+        self.analysis_line = ()
+        self.cvc_white_score = None
+        self.cvc_depth = 0
+        self.cvc_nodes = 0
         self.study_notice = ""
+        self.highlighted_squares: set[tuple[int, int]] = set()
+        self.manual_arrows: set[tuple[tuple[int, int], tuple[int, int]]] = set()
+        self.annotation_start: tuple[int, int] | None = None
+        self.annotation_dragging = False
 
     def draw_board_and_pieces(self) -> None:
         """
-        Renders the board and all pieces onto the screen.
+        Compose one complete game frame from the current controller state.
 
-        First, it draws the board, then highlights valid moves if a piece is selected.
-        If a piece is being dragged, it draws the piece at the current mouse position.
-        Finally, it highlights the last move made.
+        The HUD establishes the background and returns hit targets; the board
+        and pieces are then drawn, followed by user annotations, Study arrows,
+        legal-move hints, drag previews, and last-move borders. Active settings
+        or help panels are layered last so their controls remain visible and
+        continue to match their click handlers.
         """
         self.hud_controls = draw_game_hud(
             self.screen,
@@ -762,14 +839,25 @@ class Game:
             self.move_history,
             bool(self.ai_future and not self.ai_future.done()),
             self.flipped,
-            self.analysis_white_score,
+            (
+                self.cvc_white_score
+                if self.game_mode == "cvc"
+                else self.analysis_white_score
+            ),
             self.analysis_best_move,
-            self.analysis_depth,
-            self.analysis_nodes,
-            bool(self.analysis_future and not self.analysis_future.done()),
+            self.cvc_depth if self.game_mode == "cvc" else self.analysis_depth,
+            self.cvc_nodes if self.game_mode == "cvc" else self.analysis_nodes,
+            bool(
+                self.ai_future and not self.ai_future.done()
+                if self.game_mode == "cvc"
+                else self.analysis_future and not self.analysis_future.done()
+            ),
             self.study_notice,
+            self.analysis_top_moves,
+            self.analysis_line,
         )
         self.board.draw(self.screen, self.flipped)
+        self.draw_annotations()
         if self.game_mode == "study" and self.analysis_best_move:
             self.draw_analysis_suggestion()
 
@@ -790,7 +878,7 @@ class Game:
                     temp_row, temp_col, self.flipped
                 )
 
-                # ✅ Use flipped row/col for correct square color
+                # Use flipped row/column coordinates for the displayed square.
                 square_color = self.board.get_square_color(
                     temp_row, temp_col, self.flipped
                 )
@@ -820,36 +908,69 @@ class Game:
                 self.settings_close_rect,
             ) = draw_ai_settings(
                 self.screen,
-                self.ai_settings,
+                (
+                    self.cvc_settings[self.selected_cvc_color]
+                    if self.game_mode == "cvc"
+                    else self.ai_settings
+                ),
                 self.selected_setting_index,
                 self.board.theme,
                 self.settings_notice,
+                self.cvc_settings if self.game_mode == "cvc" else None,
+                self.selected_cvc_color,
             )
         elif self.active_panel == "help":
             self.help_close_rect = draw_quick_help(self.screen)
 
     def draw_analysis_suggestion(self) -> None:
-        """Mark the source and destination of the study engine's suggested move."""
-        start, end = self.analysis_best_move
+        """
+        Overlay arrows and origin/destination boxes for Study candidates.
+
+        Draws ranked root moves in stable rank-specific colors and falls back
+        to the best move if detailed root lines are unavailable. This is purely
+        a visual hint: it does not alter the board or submit a move.
+        """
+        lines = self.analysis_top_moves[:3]
+        if not lines and self.analysis_best_move:
+            lines = (SearchLine(self.analysis_best_move, 0),)
+        colors = ((54, 158, 238), (244, 184, 80), (193, 128, 232))
+        for index, line in enumerate(lines):
+            start, end = line.move
+            start_x, start_y = self.board.to_screen_coords(*start, self.flipped)
+            end_x, end_y = self.board.to_screen_coords(*end, self.flipped)
+            color = colors[index]
+            thickness = max(3, SQUARE_SIZE // 24)
+            for x, y in ((start_x, start_y), (end_x, end_y)):
+                pygame.draw.rect(
+                    self.screen,
+                    color,
+                    pygame.Rect(x + 2, y + 2, SQUARE_SIZE - 4, SQUARE_SIZE - 4),
+                    width=thickness,
+                    border_radius=8,
+                )
+            self.draw_arrow(start, end, color, thickness)
+
+    def draw_arrow(
+        self,
+        start: tuple[int, int],
+        end: tuple[int, int],
+        color: tuple[int, int, int],
+        thickness: int,
+    ) -> None:
+        """
+        Draw a directional arrow between two logical board squares.
+
+        Converts both coordinates using the current orientation, draws a shaft
+        between square centers, and constructs an arrowhead at the destination.
+        Color and thickness allow analysis and user annotations to share the
+        same geometry while retaining distinct styling.
+        """
         start_x, start_y = self.board.to_screen_coords(*start, self.flipped)
         end_x, end_y = self.board.to_screen_coords(*end, self.flipped)
-        color = (54, 158, 238)
-        thickness = max(3, SQUARE_SIZE // 24)
-        for x, y in ((start_x, start_y), (end_x, end_y)):
-            pygame.draw.rect(
-                self.screen,
-                color,
-                pygame.Rect(x + 2, y + 2, SQUARE_SIZE - 4, SQUARE_SIZE - 4),
-                width=thickness,
-                border_radius=8,
-            )
-
         origin = (start_x + SQUARE_SIZE // 2, start_y + SQUARE_SIZE // 2)
         destination = (end_x + SQUARE_SIZE // 2, end_y + SQUARE_SIZE // 2)
         pygame.draw.line(self.screen, color, origin, destination, thickness)
-        angle = math.atan2(
-            destination[1] - origin[1], destination[0] - origin[0]
-        )
+        angle = math.atan2(destination[1] - origin[1], destination[0] - origin[0])
         head_length = max(12, SQUARE_SIZE // 4)
         head_width = max(8, SQUARE_SIZE // 6)
         base_x = destination[0] - head_length * math.cos(angle)
@@ -867,11 +988,50 @@ class Game:
         )
         pygame.draw.polygon(self.screen, color, points)
 
+    def draw_annotations(self) -> None:
+        """
+        Render persistent user marks and the active right-drag preview.
+
+        Square marks use translucent yellow fills; saved and in-progress arrows
+        use the same logical-coordinate mapping as the board. A preview is
+        drawn only while its cursor destination remains on the playable board.
+        """
+        for row, col in self.highlighted_squares:
+            x, y = self.board.to_screen_coords(row, col, self.flipped)
+            overlay = pygame.Surface((SQUARE_SIZE, SQUARE_SIZE), pygame.SRCALPHA)
+            overlay.fill((246, 205, 64, 105))
+            self.screen.blit(overlay, (x, y))
+        for start, end in self.manual_arrows:
+            self.draw_arrow(start, end, (246, 205, 64), max(4, SQUARE_SIZE // 18))
+        if self.annotation_dragging and self.annotation_start:
+            x, y = pygame.mouse.get_pos()
+            end = self.board.from_screen_coords(x, y, self.flipped)
+            if 0 <= end[0] < ROWS and 0 <= end[1] < COLS:
+                self.draw_arrow(
+                    self.annotation_start,
+                    end,
+                    (246, 205, 64),
+                    max(4, SQUARE_SIZE // 18),
+                )
+
+    def clear_annotations(self) -> None:
+        """
+        Remove every user-created square highlight and arrow.
+
+        Called before normal left-button input so annotations do not accumulate
+        when the user resumes piece selection. Engine suggestion arrows are
+        stored separately and are not cleared by this method.
+        """
+        self.highlighted_squares.clear()
+        self.manual_arrows.clear()
+
     def handle_events(self) -> None:
         """
-        Processes all user input events (mouse, keyboard, and quit events).
+        Drain this frame's Pygame events and delegate each input by event type.
 
-        Delegates mouse down, motion, up, and keypress events to their respective handlers.
+        Centralized dispatch keeps quit handling in one place while specialized
+        handlers own move validation, UI hit-testing, and annotation gestures.
+        Events are consumed once in their original order.
         """
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -891,16 +1051,31 @@ class Game:
 
     def handle_mouse_down(self, event: pygame.event.Event) -> None:
         """
-        Handles mouse button press events.
+        Begin a right-button annotation gesture or process a left-button press.
 
-        Determines the board square where the click occurred and, if a piece of the current
-        turn's color is present, starts dragging that piece.
+        Right presses mark an origin for a possible arrow. Left presses clear
+        user annotations, then route modal/HUD controls, enforce AI-turn locks,
+        attempt a selected destination, or select a friendly piece for dragging.
+        Clicks in margins, invalid squares, or locked turns do not move pieces.
 
         Args:
-            event (pygame.event.Event): The mouse button down event.
+            event: Pygame mouse-button event containing position and button ID.
         """
+        if event.button == 3:
+            if self.active_panel is not None:
+                return
+            row, col = self.board.from_screen_coords(
+                event.pos[0], event.pos[1], self.flipped
+            )
+            if 0 <= row < ROWS and 0 <= col < COLS:
+                self.annotation_start = (row, col)
+                self.annotation_dragging = True
+            return
         if event.button != 1:
             return
+        self.clear_annotations()
+        self.annotation_start = None
+        self.annotation_dragging = False
 
         if self.active_panel == "settings":
             if self.settings_close_rect and self.settings_close_rect.collidepoint(
@@ -909,6 +1084,9 @@ class Game:
                 self.active_panel = None
                 return
             for field, rects in self.settings_controls.items():
+                if field.startswith("profile_") and rects[0].collidepoint(event.pos):
+                    self.selected_cvc_color = field[-1]
+                    return
                 if rects[0].collidepoint(event.pos):
                     self.adjust_ai_setting(field, -1)
                     return
@@ -963,13 +1141,18 @@ class Game:
             self.selected_piece = piece
             self.dragging_piece = True
 
-            # ✅ Use to_screen_coords so offsets are correct when flipped
+            # Convert through the board helper so offsets and rotation stay correct.
             square_x, square_y = self.board.to_screen_coords(row, col, self.flipped)
             self.offset_x = x - square_x
             self.offset_y = y - square_y
 
     def handle_mouse_motion(self) -> None:
-        """Handles mouse movement while dragging a piece."""
+        """
+        Preview the selected piece at the pointer while a move drag is active.
+
+        The logical board is not changed during the preview. The cursor offset
+        recorded on mouse-down keeps the sprite aligned with the grabbed point.
+        """
         if self.dragging_piece and self.selected_piece:
             mouse_x, mouse_y = pygame.mouse.get_pos()
             self.screen.blit(
@@ -979,14 +1162,40 @@ class Game:
 
     def handle_mouse_up(self, event: pygame.event.Event) -> None:
         """
-        Handles mouse button release events (dropping a piece).
+        Complete a right-button annotation or left-button piece drag.
 
-        If the drop location is a valid move for the selected piece, the move is performed;
-        otherwise, the piece is returned to its original square.
+        A right click toggles a square highlight; a right drag toggles the
+        arrow between its endpoints. A left release applies a move only when
+        its destination is legal. Invalid/outside drops cancel without
+        changing the position.
 
         Args:
-            event (pygame.event.Event): The mouse button up event.
+            event: Pygame mouse-button release with its final cursor position.
         """
+        if event.button == 3:
+            if not self.annotation_dragging or self.annotation_start is None:
+                return
+            row, col = self.board.from_screen_coords(
+                event.pos[0], event.pos[1], self.flipped
+            )
+            start = self.annotation_start
+            self.annotation_start = None
+            self.annotation_dragging = False
+            if not (0 <= row < ROWS and 0 <= col < COLS):
+                return
+            end = (row, col)
+            if start == end:
+                if end in self.highlighted_squares:
+                    self.highlighted_squares.remove(end)
+                else:
+                    self.highlighted_squares.add(end)
+                return
+            arrow = (start, end)
+            if arrow in self.manual_arrows:
+                self.manual_arrows.remove(arrow)
+            else:
+                self.manual_arrows.add(arrow)
+            return
         if event.button != 1:
             return
         if not self.dragging_piece:
@@ -1013,15 +1222,17 @@ class Game:
         self.dragging_piece = False
         self.selected_piece = None
 
-    def get_last_move(self) -> Tuple[Optional[Any], Tuple[int, int], Tuple[int, int]]:
+    def get_last_move(self) -> tuple[Any | None, tuple[int, int], tuple[int, int]]:
         """
-        Retrieves details of the most recent move from the move history.
+        Return the most recently played move in piece/start/end form.
 
         Returns:
-            A tuple containing:
-                - The piece that made the last move (or None if no moves have been made),
-                - The starting position (row, col) of the last move,
-                - The ending position (row, col) of the last move.
+            The moved piece and its logical origin/destination. Before the first
+            move, returns ``(None, (0, 0), (0, 0))`` as the controller's empty
+            history sentinel for callers that unpack the tuple.
+
+        This method reads the typed move history rather than maintaining a
+        second authoritative move record.
         """
         if len(self.move_history) > 0:
             last_move = self.move_history[-1]
@@ -1034,15 +1245,16 @@ class Game:
         row: int,
         col: int,
         prev_piece: Any,
-        prev_start: Tuple[int, int],
-        prev_end: Tuple[int, int],
-    ) -> Optional[Any]:
+        prev_start: tuple[int, int],
+        prev_end: tuple[int, int],
+    ) -> Any | None:
         """
-        Determines if a capture occurred during a move.
+        Resolve the piece removed by a proposed move before applying it.
 
-        This method checks:
-          1. Normal capture: If the destination square (row, col) is occupied.
-          2. En passant: If the move qualifies as an en passant capture.
+        Checks the destination first for an ordinary capture. If it is empty,
+        checks whether the pawn move is en passant and returns the pawn on its
+        separate capture square. This value is saved in move history so undo,
+        the capture panel, and the half-move clock agree.
 
         Args:
             piece: The piece being moved.
@@ -1069,24 +1281,41 @@ class Game:
 
     def get_position_key(self) -> str:
         """
-        Generate a key that uniquely identifies the current position for repetition checks.
-        Includes: piece placement, turn, castling rights, and en passant (if valid).
+        Return the board's complete move-relevant key for the side to move.
+
+        The serialized key includes placement, side, castling rights, and a
+        valid en-passant target. It is shared by repetition accounting and
+        worker-result freshness checks; counters such as the 50-move clock are
+        tracked separately by the controller.
         """
         return self.board.position_key(self.turn)
 
     def clear_analysis_result(self) -> None:
-        """Discard any displayed evaluation after the live position changes."""
+        """
+        Clear cached Study data whose identity belonged to another position.
+
+        Resets score, suggested move, depth/node counts, candidate rankings,
+        principal variation, and the saved board/turn identity. A worker may
+        still finish, but its result will fail the identity check before it is
+        displayed.
+        """
         self.analysis_white_score = None
         self.analysis_best_move = None
         self.analysis_depth = 0
         self.analysis_nodes = 0
+        self.analysis_top_moves = ()
+        self.analysis_line = ()
+        self.analysis_position = None
+        self.analysis_turn = None
 
     def check_game_status(self) -> None:
         """
-        Checks for game-ending conditions (checkmate or stalemate).
+        Classify the live position and update match or Study terminal state.
 
-        If either condition is met, the board is redrawn, the game loop is terminated,
-        and the endgame message is displayed.
+        Checks checkmate/stalemate first, then repetition and the 50-move rule.
+        Study mode records a readable notice while leaving the position open
+        for inspection. Other modes stop the board loop and show the result
+        screen. Nonterminal check positions update the HUD notice.
         """
         status = self.board.get_game_status(self.turn)
         message = None
@@ -1116,34 +1345,67 @@ class Game:
         self.study_notice = "Check" if status == "check" else ""
 
     def adjust_ai_setting(self, field: str, direction: int) -> None:
-        """Adjust one validated setting and immediately persist the new values."""
+        """
+        Change one bounded setting and persist the active AI profile.
+
+        Uses the selected CVC color's separate settings in CVC mode and the
+        shared settings otherwise. Values are clamped to their declared range
+        and rounded to the UI step precision. Persistence errors are surfaced
+        in the settings notice instead of being silently ignored.
+        """
         lower, upper = AISettings.RANGES[field]
         step = AISettings.STEPS[field]
-        value = getattr(self.ai_settings, field) + direction * step
+        profile_color = self.selected_cvc_color if self.game_mode == "cvc" else None
+        current_settings = (
+            self.cvc_settings[profile_color]
+            if profile_color is not None
+            else self.ai_settings
+        )
+        value = getattr(current_settings, field) + direction * step
         value = max(lower, min(upper, value))
         if field == "max_depth":
             value = int(value)
         else:
             value = round(value, 2 if field == "time_limit" else 1)
-        if value == getattr(self.ai_settings, field):
+        if value == getattr(current_settings, field):
             return
 
-        self.ai_settings = replace(self.ai_settings, **{field: value})
+        updated_settings = replace(current_settings, **{field: value})
+        if profile_color is None:
+            self.ai_settings = updated_settings
+            save_path = None
+        else:
+            self.cvc_settings[profile_color] = updated_settings
+            profile_name = "white" if profile_color == "w" else "black"
+            save_path = AISettings.config_path().with_name(
+                f"ai_settings_{profile_name}.json"
+            )
         try:
-            self.ai_settings.save()
+            updated_settings.save(save_path)
         except OSError as error:
             self.settings_notice = f"Could not save settings: {error}"
         else:
             self.settings_notice = "Settings saved to your user configuration."
 
     def cycle_board_theme(self) -> None:
-        """Select the next bundled board palette."""
+        """
+        Advance the board to the next bundled visual theme.
+
+        Cycles through ``BOARD_THEMES`` in its declared order and changes only
+        board square colors; piece assets and chess state are unaffected.
+        """
         themes = tuple(BOARD_THEMES)
         current_index = themes.index(self.board.theme)
         self.board.theme = themes[(current_index + 1) % len(themes)]
 
     def activate_hud_action(self, action: str) -> None:
-        """Handle the board-side buttons using the same behavior as hotkeys."""
+        """
+        Execute one named HUD action through the controller's normal behavior.
+
+        Button actions open/closeable panels, flip the board, toggle legal
+        hints, or request Study analysis. This adapter keeps mouse buttons and
+        keyboard shortcuts aligned without duplicating their state changes.
+        """
         if action == "help":
             self.active_panel = "help"
         elif action == "settings":
@@ -1158,7 +1420,7 @@ class Game:
 
     def handle_key_press(self, event: pygame.event.Event) -> None:
         """
-        Processes keypress events and executes corresponding game actions.
+        Process one keypress according to the active modal and game mode.
 
         Supported keys:
           - Escape: Exit the game.
@@ -1170,7 +1432,12 @@ class Game:
           - V: Redo the previously undone move.
 
         Args:
-            event (pygame.event.Event): The keypress event.
+            event: Pygame key event whose key code selects the action.
+
+        Settings/help modals consume their navigation keys first. Outside a
+        modal, shortcuts control application exit, menus, board orientation,
+        hints, resignation, and history undo/redo; Player-vs-Computer history
+        shortcuts use turn-oriented helpers.
         """
         if self.active_panel == "settings":
             if event.key in (pygame.K_ESCAPE, pygame.K_o):
@@ -1187,9 +1454,7 @@ class Game:
                     "positional_weight",
                     "pawn_structure_weight",
                 )[self.selected_setting_index]
-                self.adjust_ai_setting(
-                    field, -1 if event.key == pygame.K_LEFT else 1
-                )
+                self.adjust_ai_setting(field, -1 if event.key == pygame.K_LEFT else 1)
             elif event.key == pygame.K_t:
                 self.cycle_board_theme()
             return
@@ -1243,7 +1508,13 @@ class Game:
                 self.advance_move()
 
     def perform_move(self, row: int, col: int) -> None:
-        """Apply the selected human move through the shared move-history path."""
+        """
+        Validate and apply the selected piece's destination as a human move.
+
+        Interactive promotions open the promotion selector. All other state
+        updates are delegated to ``_apply_move`` so human and computer moves
+        share validation, history, draw counters, and terminal checks.
+        """
         piece = self.selected_piece
         if piece is None:
             raise RuntimeError("Cannot apply a human move without a selected piece")
@@ -1257,11 +1528,20 @@ class Game:
     def _apply_move(
         self,
         piece: Piece,
-        start: Tuple[int, int],
-        end: Tuple[int, int],
+        start: tuple[int, int],
+        end: tuple[int, int],
         interactive_promotion: bool,
+        promotion_choice: str | None = None,
     ) -> None:
-        """Apply one legal move and update shared history, counters, and status."""
+        """
+        Apply one legal move and update all state derived from that move.
+
+        Revalidates the destination, captures prior rights/counters, handles
+        special rules and optional promotion selection, flips the turn, records
+        the resulting repetition key and undo data, selects the next CVC AI,
+        and refreshes the terminal/check status. Illegal internal requests
+        raise instead of creating inconsistent history.
+        """
         previous_move = self.get_last_move()
         last_move = (previous_move[0], previous_move[1], previous_move[2])
         if end not in piece.valid_moves(self.board, last_move):
@@ -1273,9 +1553,7 @@ class Game:
         self.study_notice = ""
 
         was_en_passant = self.board.is_en_passant(piece, start, end, last_move)
-        captured_piece = self.get_captured_piece(
-            piece, end[0], end[1], *previous_move
-        )
+        captured_piece = self.get_captured_piece(piece, end[0], end[1], *previous_move)
         self.was_there_enemy = captured_piece is not None
         castling_move = isinstance(piece, King) and self.board.is_castle(
             piece, start, end
@@ -1296,6 +1574,7 @@ class Game:
             end,
             last_move,
             self if interactive_promotion else None,
+            promotion_choice,
         )
         self.turn = "b" if self.turn == "w" else "w"
 
@@ -1334,22 +1613,42 @@ class Game:
         self.check_game_status()
 
     def start_computer_search(self) -> None:
-        """Search a private board copy so the Pygame event loop can keep running."""
+        """
+        Start a background move search for the AI that owns the current turn.
+
+        Chooses the correct shared or color-specific settings, transfers
+        repetition/50-move context, and submits a clone plus a position/turn
+        snapshot. The live board remains exclusively on the UI thread, and the
+        snapshot is checked before any returned move can be committed.
+        """
         if self.ai_future or not self.computer_player:
             return
         if self.turn != self.computer_player.color:
             return
 
-        self.computer_player.settings = self.ai_settings
+        if self.game_mode == "cvc":
+            self.computer_player.settings = self.cvc_settings[
+                self.computer_player.color
+            ]
+        else:
+            self.computer_player.settings = self.ai_settings
+        self.configure_search_draws(self.computer_player)
         search_board = self.board.clone()
         self.ai_search_position = self.board.position_key(self.turn)
         self.ai_search_color = self.computer_player.color
         self.ai_future = self.ai_executor.submit(
-            self.computer_player.get_best_move, search_board
+            self.computer_player.analyze, search_board
         )
 
     def start_position_analysis(self) -> None:
-        """Analyze a cloned study position without blocking Pygame input or drawing."""
+        """
+        Start one bounded iterative search for the current Study position.
+
+        The worker receives a board clone and draw-history context. Each fully
+        completed depth is sent to a thread-safe progress queue for display;
+        this avoids repeatedly restarting a cold search when a deeper iteration
+        cannot finish within the configured time limit.
+        """
         if self.game_mode != "study" or (
             self.analysis_future and not self.analysis_future.done()
         ):
@@ -1357,19 +1656,58 @@ class Game:
         if self.analysis_future:
             self.finish_position_analysis()
 
-        self.analysis_white_score = None
-        self.analysis_best_move = None
-        self.analysis_depth = 0
-        self.analysis_nodes = 0
-        self.analysis_turn = self.turn
-        self.analysis_position = self.board.position_key(self.turn)
+        position_key = self.board.position_key(self.turn)
+        if self.analysis_position != position_key or self.analysis_turn != self.turn:
+            self.clear_analysis_result()
+            self.analysis_turn = self.turn
+            self.analysis_position = position_key
+        self.analysis_updates = SimpleQueue()
+        analysis_turn = self.turn
+        progress_queue = self.analysis_updates
         analyzer = ComputerPlayer(self.turn, self.ai_settings)
+        self.configure_search_draws(analyzer)
+
+        def publish_progress(result: SearchResult) -> None:
+            """
+            Forward one completed-depth snapshot to the UI thread's queue.
+
+            The captured position key and turn travel with the result, allowing
+            the consumer to discard progress after the live game has changed.
+            """
+            progress_queue.put((position_key, analysis_turn, result))
+
         self.analysis_future = self.ai_executor.submit(
-            analyzer.analyze, self.board.clone()
+            analyzer.analyze,
+            self.board.clone(),
+            self.ai_settings.max_depth,
+            self.ai_settings.time_limit,
+            True,
+            publish_progress,
         )
 
+    def configure_search_draws(self, player: ComputerPlayer) -> None:
+        """
+        Copy live draw history into an isolated computer-player search.
+
+        Removes the current occurrence from the historical count because the
+        search adds the root position itself on entry, preventing a double
+        count. The half-move clock is copied separately for the 50-move rule.
+        """
+        repetitions = dict(getattr(self, "position_counts", {}))
+        current_position = self.board.position_key(self.turn)
+        if repetitions.get(current_position, 0):
+            repetitions[current_position] -= 1
+        player.game_repetition_counts = repetitions
+        player.halfmove_clock = getattr(self, "halfmove_clock", 0)
+
     def finish_position_analysis(self) -> None:
-        """Publish a study result only if its analyzed position is still current."""
+        """
+        Collect a finished Study worker and publish only a current result.
+
+        ``Future.result`` deliberately surfaces worker exceptions. The saved
+        side-to-move and board key are compared with the live game before any
+        progress/final result is accepted; stale analysis is discarded.
+        """
         if not self.analysis_future or not self.analysis_future.done():
             return
 
@@ -1380,37 +1718,95 @@ class Game:
             self.turn != self.analysis_turn
             or self.board.position_key(self.turn) != self.analysis_position
         ):
+            self.clear_analysis_result()
             return
 
-        self.analysis_white_score = (
-            result.score if self.analysis_turn == "w" else -result.score
-        )
+        self.publish_analysis_progress()
+        self.apply_analysis_result(result, self.analysis_turn)
+
+    def publish_analysis_progress(self) -> None:
+        """
+        Drain completed search iterations on the rendering thread.
+
+        Each queue item carries the board key and side used by its worker.
+        Matching items update the HUD; stale items are ignored. Draining here
+        keeps all visible controller state changes on Pygame's main thread.
+        """
+        while True:
+            try:
+                position_key, turn, result = self.analysis_updates.get_nowait()
+            except Empty:
+                return
+            if turn != self.turn or position_key != self.board.position_key(self.turn):
+                continue
+            self.apply_analysis_result(result, turn)
+
+    def apply_analysis_result(self, result: SearchResult, turn: str) -> None:
+        """
+        Store one immutable search iteration in the HUD's score convention.
+
+        Engine scores and candidate scores are from the analyzing side's
+        perspective, so black-to-move results are negated to make every
+        displayed number White-relative. Move coordinates, depth, nodes, and
+        principal variation are copied for the current frame to render.
+        """
+        self.analysis_white_score = result.score if turn == "w" else -result.score
         self.analysis_best_move = result.move
         self.analysis_depth = result.depth
         self.analysis_nodes = result.nodes
+        self.analysis_top_moves = tuple(
+            replace(
+                line,
+                score=line.score if turn == "w" else -line.score,
+            )
+            for line in result.top_moves
+        )
+        self.analysis_line = result.principal_variation
 
     def finish_computer_search(self) -> None:
-        """Apply a completed search only if the live game still matches its snapshot."""
+        """
+        Validate and consume a completed computer move-search future.
+
+        Propagates worker errors, discards results for a changed board/turn,
+        and checks the result shape before use. Valid CVC results update the
+        White-perspective evaluation; the selected move and promotion are then
+        applied through the shared game-history path.
+        """
         if not self.ai_future or not self.ai_future.done():
             return
 
         future = self.ai_future
         self.ai_future = None
-        move = future.result()
+        result = future.result()
         if (
             self.turn != self.ai_search_color
             or self.board.position_key(self.turn) != self.ai_search_position
         ):
             return
+        if not isinstance(result, SearchResult):
+            raise TypeError("Computer search did not return a SearchResult")
+        move = result.move
         if move is None:
             self.check_game_status()
             if self.running:
                 raise RuntimeError("AI found no move in a position with legal moves")
             return
-        self.computer_move(move)
+        if self.game_mode == "cvc":
+            self.cvc_white_score = (
+                result.score if self.ai_search_color == "w" else -result.score
+            )
+            self.cvc_depth = result.depth
+            self.cvc_nodes = result.nodes
+        self.computer_move(move, result.promotion)
 
     def shutdown(self) -> None:
-        """Stop background search work during application shutdown."""
+        """
+        Stop executor work cleanly and surface exceptions from running jobs.
+
+        Queued tasks are cancelled where possible. Already-running searches are
+        awaited before the Pygame application exits, preventing worker access
+        to objects after their owning game has been torn down.
+        """
         future = self.ai_future
         analysis_future = self.analysis_future
         cancelled = future.cancel() if future else False
@@ -1423,9 +1819,17 @@ class Game:
 
     def computer_move(
         self,
-        move: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
+        move: tuple[tuple[int, int], tuple[int, int]] | None = None,
+        promotion_choice: str | None = None,
     ) -> None:
-        """Validate and apply the computer's move through the shared move path."""
+        """
+        Apply a selected computer move through the shared validated move path.
+
+        Confirms that the configured AI owns the current turn, obtains a move
+        from the player only when one was not supplied, and carries the search's
+        promotion piece into board application. A missing move is a no-op;
+        malformed origins are reported by the move application path.
+        """
         player = self.computer_player
         if not player or self.turn != player.color:
             return
@@ -1433,7 +1837,9 @@ class Game:
             return
 
         if move is None:
-            move = player.get_best_move(self.board)
+            result = player.analyze(self.board)
+            move = result.move
+            promotion_choice = result.promotion
         if move is None:
             return
 
@@ -1441,10 +1847,23 @@ class Game:
         piece = self.board.board[start[0]][start[1]]
         if piece is None:
             raise RuntimeError("AI returned a move from an empty square")
-        self._apply_move(piece, start, end, interactive_promotion=False)
+        self._apply_move(
+            piece,
+            start,
+            end,
+            interactive_promotion=False,
+            promotion_choice=promotion_choice,
+        )
 
     def reset_match(self) -> None:
-        """Create a fresh position and discard any result from a previous search."""
+        """
+        Replace the current match with a clean starting position.
+
+        Cancels pending jobs when possible, invalidates their snapshots, keeps
+        the selected board theme, and resets turn, selection, counters, history,
+        and display state. A worker already in progress is still guarded by
+        position checks before its result can affect a later match.
+        """
         if self.ai_future and self.ai_future.cancel():
             self.ai_future = None
         if self.analysis_future and self.analysis_future.cancel():
@@ -1467,16 +1886,17 @@ class Game:
 
     def run(self, mode: str) -> None:
         """
-        Runs the main game loop.
+        Run successive matches, each with its own configured game mode.
 
-        This function manages:
-        - The game setup and initial mode selection.
-        - The continuous rendering of the board.
-        - Handling user inputs and AI moves.
-        - Running AI vs AI when in 'cvc' mode.
+        Sets up player colors and CVC agents, resets match state, then drives a
+        responsive render/input loop. Study progress is drained on the UI
+        thread; PVC/CVC moves are scheduled asynchronously. After a match,
+        restart and menu requests create a fresh position; an ordinary result
+        exits this method's loop.
 
         Args:
-            mode (str): The game mode ('help', 'pvp', 'pvc', or 'cvc').
+            mode: Initial mode identifier such as ``"pvp"``, ``"pvc"``,
+                ``"study"``, ``"cvc"``, or ``"help"``.
         """
 
         while True:
@@ -1499,8 +1919,8 @@ class Game:
                 self.flipped = player_color == "b"
 
             elif mode == "cvc":
-                self.computer_white = ComputerPlayer("w", self.ai_settings)
-                self.computer_black = ComputerPlayer("b", self.ai_settings)
+                self.computer_white = ComputerPlayer("w", self.cvc_settings["w"])
+                self.computer_black = ComputerPlayer("b", self.cvc_settings["b"])
                 self.computer_player = self.computer_white
 
             self.initialize_game_state()
@@ -1512,8 +1932,15 @@ class Game:
                     self.display_help()
                     continue
 
-                if self.analysis_future and self.analysis_future.done():
-                    self.finish_position_analysis()
+                if self.game_mode == "study":
+                    self.publish_analysis_progress()
+                    if self.analysis_future and self.analysis_future.done():
+                        self.finish_position_analysis()
+                    elif (
+                        self.analysis_future is None
+                        and self.analysis_position != self.board.position_key(self.turn)
+                    ):
+                        self.start_position_analysis()
 
                 self.draw_board_and_pieces()
 
@@ -1530,12 +1957,11 @@ class Game:
                     ):
                         self.start_computer_search()
 
-                elif self.game_mode == "cvc":
-                    if (
-                        pygame.time.get_ticks() >= next_computer_move
-                        and self.ai_future is None
-                    ):
-                        self.start_computer_search()
+                elif self.game_mode == "cvc" and (
+                    pygame.time.get_ticks() >= next_computer_move
+                    and self.ai_future is None
+                ):
+                    self.start_computer_search()
 
                 self.handle_events()
                 pygame.display.flip()
@@ -1554,25 +1980,35 @@ class Game:
 
     def check_threefold_repetition(self) -> bool:
         """
-        Checks if the current position (with castling and en passant rights)
-        has appeared at least 3 times.
+        Report whether the current full position key has occurred three times.
+
+        The count includes the current side-to-move, castling rights, and valid
+        en-passant state, so positions with different legal moves are not
+        treated as repetitions.
         """
         current_key = self.get_position_key()
         return self.position_counts.get(current_key, 0) >= 3
 
     def fifty_move_rule(self) -> bool:
         """
-        Returns True if 50-move rule applies (no pawn move or capture in last 50 moves).
+        Check whether 100 half-moves elapsed without a pawn move or capture.
+
+        The counter is reset when either event occurs; reaching 100 half-moves
+        corresponds to the game's implemented 50-move draw threshold.
         """
         return self.halfmove_clock >= 100  # 100 half-moves = 50 moves
 
     def endgame(self, message: str, color: str) -> None:
         """
-        Displays the endgame screen with a message and instructions for exit or replay.
+        Show the terminal result and wait for replay or menu navigation.
+
+        Renders the result card and consumes only its supported keyboard and
+        button actions. It updates ``restart_requested`` or ``return_to_menu``
+        for the outer game loop rather than constructing the next match here.
 
         Args:
-            message (str): The outcome message ("Draw", "Checkmate", or "Surrender").
-            color (str): The color of the player who lost ("w" for white, "b" for black).
+            message: Result text such as checkmate, draw, or resignation.
+            color: Losing/side-to-move color used to identify the winner.
         """
         buttons = draw_endgame_screen(self.screen, message, color, WIDTH, HEIGHT)
         waiting = True

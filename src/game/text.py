@@ -1,7 +1,5 @@
 """Small text-layout helpers shared by Pygame screens and panels."""
 
-from typing import List
-
 import pygame
 
 
@@ -12,7 +10,12 @@ def fit_font(
     min_size: int = 12,
     bold: bool = False,
 ) -> pygame.font.Font:
-    """Choose the largest system font size that keeps one line inside a width."""
+    """
+    Select the largest available system-font size that fits a single line.
+
+    Checks sizes from ``max_size`` down to ``min_size`` using rendered pixel
+    width and returns the minimum-size font if even that size is too wide.
+    """
     for size in range(max_size, min_size - 1, -1):
         font = pygame.font.SysFont("segoeui", size, bold=bold)
         if font.size(text)[0] <= max_width:
@@ -21,7 +24,12 @@ def fit_font(
 
 
 def fit_text(text: str, font: pygame.font.Font, max_width: int) -> str:
-    """Keep a one-line label within its box, shortening it only if necessary."""
+    """
+    Preserve a label when it fits, otherwise shorten it with an ellipsis.
+
+    Trims at word boundaries where possible and then at character boundaries
+    for long unbroken strings. Returns an empty string if no prefix fits.
+    """
     if font.size(text)[0] <= max_width:
         return text
 
@@ -35,10 +43,16 @@ def fit_text(text: str, font: pygame.font.Font, max_width: int) -> str:
     return trimmed + suffix
 
 
-def wrap_text(text: str, font: pygame.font.Font, max_width: int) -> List[str]:
-    """Wrap words to a pixel width, preserving intentional blank lines."""
+def wrap_text(text: str, font: pygame.font.Font, max_width: int) -> list[str]:
+    """
+    Break paragraphs into rendered lines no wider than ``max_width``.
+
+    Explicit blank lines remain blank; oversized individual words are split
+    into character chunks so the screen layout remains bounded even for long
+    identifiers or unspaced text.
+    """
     max_width = max(1, max_width)
-    lines: List[str] = []
+    lines: list[str] = []
     for paragraph in text.splitlines() or [""]:
         if not paragraph:
             lines.append("")

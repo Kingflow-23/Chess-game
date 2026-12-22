@@ -1,7 +1,5 @@
 """Rendering helpers for non-board screens."""
 
-from typing import Dict
-
 import pygame
 
 from settings import GAME_TITLE
@@ -9,7 +7,13 @@ from src.game.text import fit_font, wrap_text
 
 
 def draw_help_screen(screen: pygame.Surface, width: int, height: int) -> None:
-    """Render mouse-first controls and an explanation of the study mode."""
+    """
+    Render a standalone controls page sized to the current display dimensions.
+
+    Wraps the complete controls and mode guidance into the available vertical
+    space, reducing font size as needed, then flips the display. Input handling
+    remains with the application loop.
+    """
     screen.fill((20, 24, 30))
     title_text = f"{GAME_TITLE} - How to Play"
     title_font = fit_font(
@@ -20,11 +24,13 @@ def draw_help_screen(screen: pygame.Surface, width: int, height: int) -> None:
     instructions = [
         "Click a piece, then click a highlighted destination, or drag and drop it.",
         "Green dots are legal moves; red dots are captures.",
+        "Right-drag draws a yellow arrow; right-click highlights a square; left-click clears marks.",
         "F flips the board. S shows or hides legal-move hints.",
         "C undoes; V redoes. In Player vs Computer, undo/redo covers your turn.",
         "Z resigns. Enter restarts after a result. Backspace returns to the menu.",
         "O opens AI tuning. F1 opens a quick guide during a game.",
-        "Study mode includes an always-visible evaluation bar and on-demand engine analysis.",
+        "Study mode continuously analyzes positions and shows three candidate moves.",
+        "Computer vs Computer shows an evaluation bar; O settings tune each AI separately.",
         "The evaluation bar is from White's point of view; the suggested move is a hint.",
         "Analysis never makes a move automatically.",
         "",
@@ -40,10 +46,7 @@ def draw_help_screen(screen: pygame.Surface, width: int, height: int) -> None:
         font = pygame.font.SysFont("segoeui", font_size)
         lines = wrap_text("\n".join(instructions), font, available_width)
         line_height = font.get_linesize() + 4
-        if (
-            len(lines) * line_height <= content_bottom - content_top
-            or font_size <= 14
-        ):
+        if len(lines) * line_height <= content_bottom - content_top or font_size <= 14:
             break
         font_size -= 1
     for index, line in enumerate(lines):
@@ -60,8 +63,14 @@ def draw_endgame_screen(
     losing_color: str,
     width: int,
     height: int,
-) -> Dict[str, pygame.Rect]:
-    """Render a result card and return the clickable menu/replay buttons."""
+) -> dict[str, pygame.Rect]:
+    """
+    Draw a dimmed endgame card and provide hitboxes for menu and replay actions.
+
+    Draw and decisive results receive different wording; the supplied losing
+    side determines the winner for decisive outcomes. Returned rectangles let
+    the controller route clicks without embedding game logic in rendering.
+    """
     draw_messages = {
         "Draw": "It's a draw!",
         "Draw by repetition": "It's a draw by repetition!",

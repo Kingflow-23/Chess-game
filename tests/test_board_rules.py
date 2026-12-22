@@ -13,7 +13,10 @@ from tests.helpers import empty_board
 
 
 class BoardRuleTests(unittest.TestCase):
+    """Verify board move legality, special rules, and display-coordinate helpers."""
+
     def test_initial_position_has_twenty_legal_moves(self):
+        """Check the standard setup exposes twenty White moves and remains active."""
         board = Board()
 
         legal_moves = [
@@ -28,6 +31,7 @@ class BoardRuleTests(unittest.TestCase):
         self.assertEqual(board.get_game_status("w"), "active")
 
     def test_en_passant_is_a_legal_capture(self):
+        """Allow en passant only after an adjacent opposing pawn's double step."""
         board = empty_board()
         white_pawn = Pawn(3, 4, "w")
         black_pawn = Pawn(3, 5, "b")
@@ -38,6 +42,7 @@ class BoardRuleTests(unittest.TestCase):
         self.assertIn((2, 5), white_pawn.valid_moves(board, board.last_move))
 
     def test_en_passant_cannot_expose_the_king_to_a_rook(self):
+        """Reject en passant when removing both pawns opens a rook attack on the king."""
         board = empty_board(white_king=(3, 0))
         white_pawn = Pawn(3, 4, "w")
         black_pawn = Pawn(3, 5, "b")
@@ -49,12 +54,26 @@ class BoardRuleTests(unittest.TestCase):
         self.assertNotIn((2, 5), white_pawn.valid_moves(board, board.last_move))
 
     def test_castling_requires_a_friendly_rook(self):
+        """Deny castling when the home corner contains an opponent's rook."""
         board = empty_board()
         board.board[7][7] = Rook(7, 7, "b")
 
         self.assertFalse(board.can_castle("w")["kingside"])
 
+    def test_pawn_check_uses_the_attacking_pawn_direction(self):
+        """Do not report pawns behind a king as attackers."""
+        board = empty_board(white_king=(4, 4), black_king=(0, 4))
+        board.board[5][3] = Pawn(5, 3, "b")
+        board.board[3][3] = Pawn(3, 3, "b")
+
+        self.assertTrue(board.is_check("w"))
+
+        board.board[3][3] = None
+        board.board[5][3] = Pawn(5, 3, "b")
+        self.assertFalse(board.is_check("w"))
+
     def test_capturing_a_home_rook_removes_its_castling_right(self):
+        """Revoke both affected castling rights when a home rook is captured."""
         board = empty_board()
         white_rook = Rook(7, 0, "w")
         black_rook = Rook(0, 7, "b")
@@ -67,6 +86,7 @@ class BoardRuleTests(unittest.TestCase):
         self.assertTrue(board.rook_moved["w_queenside"])
 
     def test_clone_keeps_the_en_passant_pawn_on_the_cloned_board(self):
+        """Ensure cloned last-move references target the clone and preserve en passant."""
         board = empty_board()
         white_pawn = Pawn(3, 4, "w")
         black_pawn = Pawn(3, 5, "b")
@@ -83,6 +103,7 @@ class BoardRuleTests(unittest.TestCase):
         )
 
     def test_fullscreen_board_coordinates_round_trip_in_both_orientations(self):
+        """Round-trip every square through display coordinates for both rotations."""
         board = Board()
         for flipped in (False, True):
             for row in range(8):
@@ -104,6 +125,7 @@ class BoardRuleTests(unittest.TestCase):
         self.assertGreaterEqual(BOARD_OFFSET_X, 0)
 
     def test_missing_last_move_does_not_draw_yellow_outside_the_board(self):
+        """Ignore invalid historical coordinates rather than painting outside the board."""
         board = Board()
         screen = pygame.Surface((1280, 900))
         screen.fill((17, 23, 31))
@@ -118,6 +140,7 @@ class BoardRuleTests(unittest.TestCase):
         self.assertEqual(pygame.image.tostring(screen, "RGB"), before)
 
     def test_valid_last_move_is_still_highlighted(self):
+        """Confirm a valid move's origin square receives the last-move highlight."""
         board = Board()
         screen = pygame.Surface((1280, 900))
         start = (6, 4)

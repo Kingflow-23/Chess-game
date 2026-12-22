@@ -5,7 +5,13 @@ from src.board.pieces import King
 
 
 def empty_board(white_king=(7, 4), black_king=(0, 4)):
-    """Create a blank position with both kings placed and move rights reset."""
+    """
+    Create a minimal legal-test fixture with kings and fresh castling rights.
+
+    All other squares are empty, en-passant history is cleared, and king
+    coordinates agree with their piece objects. Optional coordinates support
+    focused king-safety and terminal-position scenarios.
+    """
     board = Board()
     board.board = [[None for _ in range(8)] for _ in range(8)]
     board.white_king = white_king
