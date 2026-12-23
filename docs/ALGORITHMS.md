@@ -190,7 +190,7 @@ settings file.
 | Setting | Default | Allowed range | What it changes |
 | --- | ---: | ---: | --- |
 | Maximum search depth | 5 plies | 1-8 | Upper bound on completed iterative-deepening depth. |
-| Thinking time | 0.75 seconds | 0.1-3.0, in 0.05-second steps | Deadline per move/analysis. |
+| Thinking time | 0.75 seconds | 0.1-10.0, in 0.05-second steps | Deadline per move/analysis. |
 | Material value | 1.0x | 0.5-2.0 | Scales all base piece values. |
 | Position / piece-square | 1.0x | 0.5-2.0 | Scales square tables, rook-file bonuses, and bishop-pair bonus. |
 | Pawn structure | 1.0x | 0.0-2.0 | Scales passed, doubled, and isolated pawn terms. |

@@ -902,7 +902,7 @@ class ComputerPlayer:
             or not math.isfinite(time_limit)
             or not time_limits[0] <= time_limit <= time_limits[1]
         ):
-            raise ValueError("time_limit must be between 0.1 and 3.0 seconds")
+            raise ValueError("time_limit must be between 0.1 and 10.0 seconds")
 
         legal_moves = self.get_all_moves(board, self.color)
         if not legal_moves:

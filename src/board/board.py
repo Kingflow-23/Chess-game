@@ -61,10 +61,14 @@ class Board:
         if self.last_move:
             last_piece, start, end = self.last_move
             cloned_piece = new_board.board[end[0]][end[1]]
-            if isinstance(cloned_piece, type(last_piece)):
+            if isinstance(
+                cloned_piece, type(last_piece)
+            ):  # Ensure the cloned piece is of the same type
                 new_board.last_move = (cloned_piece, start, end)
             else:
-                new_board.last_move = self.last_move
+                new_board.last_move = (
+                    self.last_move
+                )  # Fallback to the original last_move if the piece types don't match
         else:
             new_board.last_move = None
         return new_board
@@ -77,6 +81,7 @@ class Board:
         rights, and an en-passant target only when an adjacent pawn can use it.
         It intentionally excludes counters used only for draw thresholds.
         """
+        # Placement is a string of 64 characters, each representing a square on the board. Eg: "wp" for white pawn, "bk" for black king, "--" for empty square.
         placement = "".join(
             piece.color + piece.piece_type if piece else "--"
             for row in self.board

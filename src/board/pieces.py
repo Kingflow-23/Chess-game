@@ -73,6 +73,7 @@ class Piece(ABC):
         Args:
             board (Board()): The board instance to check for king safety.
             moves (list):  The list of moves to filter.
+            special_captures (dict): A mapping of moves to special capture positions (e.g., en passant).
 
         Returns:
             safe_moves: The list of moves that do not put the King in check.

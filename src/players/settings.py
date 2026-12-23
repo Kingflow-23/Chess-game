@@ -15,6 +15,13 @@ class AISettings:
 
     The search fields control the maximum work for one move. Evaluation weights
     scale groups of project-authored heuristics; they do not change chess rules.
+
+    Values explanation:
+        max_depth: Maximum depth of the search tree. Higher values increase computation time.
+        time_limit: Maximum time (in seconds) allowed for the AI to make a move.
+        material_weight: Weight for material balance in the evaluation function.
+        positional_weight: Weight for positional factors in the evaluation function.
+        pawn_structure_weight: Weight for pawn structure in the evaluation function.
     """
 
     max_depth: int = 5
@@ -25,7 +32,7 @@ class AISettings:
 
     RANGES: ClassVar[dict[str, tuple[float, float]]] = {
         "max_depth": (1, 8),
-        "time_limit": (0.1, 3.0),
+        "time_limit": (0.1, 10.0),
         "material_weight": (0.5, 2.0),
         "positional_weight": (0.5, 2.0),
         "pawn_structure_weight": (0.0, 2.0),

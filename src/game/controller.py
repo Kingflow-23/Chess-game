@@ -337,8 +337,13 @@ class Game:
                     width=2,
                     border_radius=12,
                 )
-                text = font.render(
-                    label, True, (255, 255, 255) if hovered else (37, 45, 54)
+                label_font = fit_font(
+                    label, rect.width - 24, font.get_height(), 12, True
+                )
+                text = label_font.render(
+                    fit_text(label, label_font, rect.width - 24),
+                    True,
+                    (255, 255, 255) if hovered else (37, 45, 54),
                 )
                 screen.blit(text, text.get_rect(center=rect.center))
             hint = hint_font.render(

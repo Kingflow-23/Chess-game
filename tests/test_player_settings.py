@@ -50,6 +50,12 @@ class AISettingsTests(unittest.TestCase):
             AISettings(max_depth=9)
         with self.assertRaises(ValueError):
             AISettings(time_limit=0)
+        with self.assertRaises(ValueError):
+            AISettings(time_limit=10.1)
+
+    def test_time_budget_accepts_the_new_ten_second_limit(self):
+        """Allow the configured time budget to reach ten seconds."""
+        self.assertEqual(AISettings(time_limit=10.0).time_limit, 10.0)
 
 
 if __name__ == "__main__":

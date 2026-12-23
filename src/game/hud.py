@@ -101,6 +101,28 @@ def _draw_button(
     screen.blit(rendered, rendered.get_rect(center=rect.center))
 
 
+def _draw_wrapped_text(
+    screen: pygame.Surface,
+    value: str,
+    position: tuple[int, int],
+    font: pygame.font.Font,
+    color: Color,
+    max_width: int,
+) -> int:
+    """Draw wrapped lines and return the vertical space they occupy."""
+    line_height = font.get_linesize() + 2
+    lines = wrap_text(value, font, max_width)
+    for index, line in enumerate(lines):
+        _text(
+            screen,
+            line,
+            (position[0], position[1] + index * line_height),
+            font,
+            color,
+        )
+    return line_height * len(lines)
+
+
 def _move_label(record: MoveRecord) -> str:
     """
     Format one played move using origin/destination algebraic coordinates.
@@ -293,9 +315,10 @@ def draw_game_hud(
     )
 
     buttons: ButtonMap = {}
-    y = panel.y + 142
+    compact_study = game_mode == "study" and panel.height < 620
+    y = panel.y + (128 if compact_study else 142)
     if game_mode == "study":
-        analysis_button = pygame.Rect(left, y, width, 40)
+        analysis_button = pygame.Rect(left, y, width, 32 if compact_study else 40)
         analyze_label = (
             "Analyzing position..."
             if analysis_pending
@@ -304,7 +327,7 @@ def draw_game_hud(
         _draw_button(screen, analysis_button, analyze_label, mouse_pos)
         buttons["analyze"] = analysis_button
 
-        bar_y = y + 50
+        bar_y = y + (40 if compact_study else 50)
         score_text = "No evaluation yet"
         fraction = 0.5
         if analysis_score is not None:
@@ -319,7 +342,12 @@ def draw_game_hud(
             small_font,
             ACCENT,
         )
-        bar = pygame.Rect(left, bar_y + 24, width, 18)
+        bar = pygame.Rect(
+            left,
+            bar_y + (18 if compact_study else 24),
+            width,
+            12 if compact_study else 18,
+        )
         pygame.draw.rect(screen, (24, 28, 34), bar, border_radius=6)
         white_width = int(bar.width * fraction)
         if white_width:
@@ -329,7 +357,44 @@ def draw_game_hud(
                 pygame.Rect(bar.x, bar.y, white_width, bar.height),
                 border_radius=6,
             )
-        if analysis_score is not None and analysis_move is not None:
+        if compact_study:
+            if analysis_top_moves:
+                details = "Best moves"
+            elif analysis_score is not None and analysis_move is None:
+                details = "No legal move to suggest."
+            elif analysis_move is not None:
+                details = "Best move"
+            elif analysis_pending:
+                details = "Analysis in progress"
+            else:
+                details = "Waiting for analysis"
+            content_y = bar_y + 34
+            content_y += _draw_wrapped_text(
+                screen, details, (left, content_y), small_font, MUTED_TEXT, width
+            )
+            candidate_lines = analysis_top_moves[:3]
+            if not candidate_lines and analysis_move is not None:
+                start, end = analysis_move
+                best_label = _analysis_move_label(board, start, end)
+                content_y += _draw_wrapped_text(
+                    screen,
+                    f"Best: {best_label}",
+                    (left, content_y),
+                    small_font,
+                    TEXT,
+                    width,
+                )
+            for index, line in enumerate(candidate_lines, start=1):
+                start, end = line.move
+                move_label = _analysis_move_label(board, start, end, line.promotion)
+                white_score = line.score if turn == "w" else -line.score
+                candidate = f"{index}. {move_label}  {white_score / 100:+.2f}"
+                candidate_font = fit_font(candidate, width, small_font.get_height(), 10)
+                content_y += _draw_wrapped_text(
+                    screen, candidate, (left, content_y), candidate_font, TEXT, width
+                )
+            y = content_y + 8
+        elif analysis_score is not None and analysis_move is not None:
             start, end = analysis_move
             best_promotion = (
                 analysis_top_moves[0].promotion
@@ -347,30 +412,37 @@ def draw_game_hud(
             details = "No legal move to suggest."
         else:
             details = "Live analysis starts automatically."
-        _text(screen, details, (left, bar_y + 48), small_font, max_width=width)
-        if analysis_top_moves:
-            move_labels = []
-            for index, line in enumerate(analysis_top_moves[:3], start=1):
-                start, end = line.move
-                move_label = _analysis_move_label(board, start, end, line.promotion)
-                move_labels.append(f"{index}. {move_label} {line.score / 100:+.2f}")
-            _text(
-                screen,
-                "  ".join(move_labels),
-                (left, bar_y + 70),
-                small_font,
-                max_width=width,
+        if not compact_study:
+            content_y = bar_y + 48
+            content_y += _draw_wrapped_text(
+                screen, details, (left, content_y), small_font, TEXT, width
             )
-        if analysis_line:
-            _text(
-                screen,
-                "Line: " + _analysis_line_label(board, analysis_line),
-                (left, bar_y + 92),
-                small_font,
-                MUTED_TEXT,
-                width,
-            )
-        y += 174
+            if analysis_top_moves:
+                content_y += 4
+                for index, line in enumerate(analysis_top_moves[:3], start=1):
+                    start, end = line.move
+                    move_label = _analysis_move_label(board, start, end, line.promotion)
+                    white_score = line.score if turn == "w" else -line.score
+                    candidate = f"{index}. {move_label}  {white_score / 100:+.2f}"
+                    content_y += _draw_wrapped_text(
+                        screen,
+                        candidate,
+                        (left, content_y),
+                        small_font,
+                        TEXT,
+                        width,
+                    )
+            if analysis_line:
+                content_y += 4
+                content_y += _draw_wrapped_text(
+                    screen,
+                    "Line: " + _analysis_line_label(board, analysis_line),
+                    (left, content_y),
+                    small_font,
+                    MUTED_TEXT,
+                    width,
+                )
+            y = max(y + 174, content_y + 12)
     elif game_mode == "cvc":
         score_text = (
             f"White {analysis_score / 100:+.2f}"
@@ -408,54 +480,57 @@ def draw_game_hud(
         _text(screen, detail, (left, y + 50), small_font, MUTED_TEXT, width)
         y += 82
 
-    pygame.draw.line(screen, (69, 79, 91), (left, y), (right, y), 1)
-    _text(screen, "CAPTURES", (left, y + 12), body_font)
-    captured_by = {"w": [], "b": []}
-    for record in move_history:
-        captured = record["captured"]
-        if captured is not None:
-            captured_by["w" if captured.color == "b" else "b"].append(captured)
+    if not compact_study:
+        pygame.draw.line(screen, (69, 79, 91), (left, y), (right, y), 1)
+        _text(screen, "CAPTURES", (left, y + 12), body_font)
+        captured_by = {"w": [], "b": []}
+        for record in move_history:
+            captured = record["captured"]
+            if captured is not None:
+                captured_by["w" if captured.color == "b" else "b"].append(captured)
 
-    icon_size = max(18, min(28, SQUARE_SIZE // 3))
-    for index, color in enumerate(("w", "b")):
-        owner = "White" if color == "w" else "Black"
-        row_y = y + 47 + index * 36
-        _text(screen, f"{owner}:", (left, row_y + 3), small_font, MUTED_TEXT)
-        icon_x = left + 66
-        for captured in captured_by[color]:
-            image = _scaled_piece(f"{captured.color}{captured.piece_type}", icon_size)
-            if icon_x + icon_size > right:
-                break
-            screen.blit(image, (icon_x, row_y))
-            icon_x += icon_size + 3
-        if not captured_by[color]:
-            _text(screen, "--", (icon_x, row_y + 2), small_font, MUTED_TEXT)
+        icon_size = max(18, min(28, SQUARE_SIZE // 3))
+        for index, color in enumerate(("w", "b")):
+            owner = "White" if color == "w" else "Black"
+            row_y = y + 47 + index * 36
+            _text(screen, f"{owner}:", (left, row_y + 3), small_font, MUTED_TEXT)
+            icon_x = left + 66
+            for captured in captured_by[color]:
+                image = _scaled_piece(
+                    f"{captured.color}{captured.piece_type}", icon_size
+                )
+                if icon_x + icon_size > right:
+                    break
+                screen.blit(image, (icon_x, row_y))
+                icon_x += icon_size + 3
+            if not captured_by[color]:
+                _text(screen, "--", (icon_x, row_y + 2), small_font, MUTED_TEXT)
 
-    history_y = y + 128
-    pygame.draw.line(screen, (69, 79, 91), (left, history_y), (right, history_y), 1)
-    _text(screen, "MOVE HISTORY", (left, history_y + 12), body_font)
-    line_height = max(25, body_font.get_linesize())
-    max_lines = max(2, (panel.bottom - (history_y + 47) - 155) // line_height)
-    first_move = max(0, (len(move_history) - max_lines * 2) // 2 * 2)
-    history_clip = pygame.Rect(
-        left, history_y + 42, width, max(0, panel.bottom - (history_y + 162))
-    )
-    screen.set_clip(history_clip)
-    try:
-        for move_index in range(first_move, len(move_history), 2):
-            white_record = move_history[move_index]
-            black_record = (
-                move_history[move_index + 1]
-                if move_index + 1 < len(move_history)
-                else None
-            )
-            line = f"{move_index // 2 + 1:>2}. {_move_label(white_record)}"
-            if black_record is not None:
-                line += f"   {_move_label(black_record)}"
-            row_y = history_y + 46 + ((move_index - first_move) // 2) * line_height
-            _text(screen, line, (left, row_y), small_font)
-    finally:
-        screen.set_clip(None)
+        history_y = y + 128
+        pygame.draw.line(screen, (69, 79, 91), (left, history_y), (right, history_y), 1)
+        _text(screen, "MOVE HISTORY", (left, history_y + 12), body_font)
+        line_height = max(25, body_font.get_linesize())
+        max_lines = max(2, (panel.bottom - (history_y + 47) - 155) // line_height)
+        first_move = max(0, (len(move_history) - max_lines * 2) // 2 * 2)
+        history_clip = pygame.Rect(
+            left, history_y + 42, width, max(0, panel.bottom - (history_y + 162))
+        )
+        screen.set_clip(history_clip)
+        try:
+            for move_index in range(first_move, len(move_history), 2):
+                white_record = move_history[move_index]
+                black_record = (
+                    move_history[move_index + 1]
+                    if move_index + 1 < len(move_history)
+                    else None
+                )
+                line = f"{move_index // 2 + 1:>2}. {_move_label(white_record)}"
+                if black_record is not None:
+                    line += f"   {_move_label(black_record)}"
+                row_y = history_y + 46 + ((move_index - first_move) // 2) * line_height
+                _text(screen, line, (left, row_y), small_font)
+        finally:
+            screen.set_clip(None)
 
     button_y = panel.bottom - 116
     gap = 8
